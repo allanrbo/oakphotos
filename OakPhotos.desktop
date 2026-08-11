@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=OakPhotos
+Comment=View local JPEG and HEIC photos
+Icon=emblem-symbolic-link
+Exec=/home/allan/bin/oakphotos %F
+Terminal=false
+Categories=Graphics;Viewer;
+MimeType=inode/directory;

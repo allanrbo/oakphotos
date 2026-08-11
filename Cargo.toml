@@ -1,5 +1,5 @@
 [package]
-name = "photo-viewer"
+name = "oakphotos"
 version = "0.1.0"
 edition = "2024"
 
@@ -14,6 +14,9 @@ walkdir = "2"
 
 [build-dependencies]
 cmake = "0.1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSError", "NSFileManager", "NSString", "NSURL"] }
 
 [profile.release]
 lto = "thin"

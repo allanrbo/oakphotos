@@ -19,8 +19,8 @@ sources into Cargo's build directory.
 cargo build --release
 ```
 
-The executable is `target/release/photo-viewer` on Linux and macOS, or
-`target\release\photo-viewer.exe` on Windows.
+The executable is `target/release/oakphotos` on Linux and macOS, or
+`target\release\oakphotos.exe` on Windows.
 
 ## Check
 

@@ -1,4 +1,4 @@
-# Photo viewer plan
+# OakPhotos plan
 
 ## Goal
 
@@ -32,15 +32,22 @@ thousands of JPEG and HEIC files.
   arguments the app opens empty and accepts a dropped directory. A drop replaces
   the current view.
 - Supported extensions are `.jpg`, `.jpeg`, `.heic`, and `.heif`, ignoring case.
-- The app scans metadata before displaying the sorted grid and reports progress.
+- The app scans metadata in bounded batches before displaying the sorted grid.
+  During this phase the window contains only a centered progress bar.
 - Newest photos come first. The sort key is EXIF `DateTimeOriginal`, then file
   creation time, then modification time, with path as a deterministic tie-break.
 - A continuous slider changes grid cell size from thumbnails through a layout
-  suitable for roughly six photos on a 4K display.
+  suitable for roughly six photos on a 4K display. The initial cell size is 600
+  pixels.
+- The grid uses Iced's built-in right-side scrollbar and supports arrow, Page
+  Up, Page Down, Home, and End navigation.
 - Enter or double-click opens one photo in the same window. Escape returns to the
   grid.
 - Delete moves selected photos to the platform Trash or Recycle Bin and removes
   them from the current view only after the operation succeeds.
+- The app keeps session-only undo information for its own deletions. A keyboard
+  shortcut opens the platform's native Trash viewer; no private trash directory
+  or permanent deletion history is created.
 
 ## Performance rules
 

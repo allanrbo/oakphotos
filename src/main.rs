@@ -1,19 +1,35 @@
 mod decode;
 mod scan;
+mod trash_ops;
 
 use iced::keyboard::{Key, key};
 use iced::mouse;
-use iced::widget::{button, canvas, column, container, image, row, slider, text};
+use iced::widget::{
+    button, canvas, column, container, image, progress_bar, row, scrollable, slider, space, text,
+};
 use iced::{Color, ContentFit, Element, Fill, Point, Rectangle, Size, Task, Theme};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 fn main() -> iced::Result {
     iced::application(App::new, App::update, App::view)
-        .title("Photo viewer")
+        .title("OakPhotos")
+        .theme(app_theme)
         .subscription(App::subscription)
         .run()
+}
+
+fn app_theme(_app: &App) -> Theme {
+    Theme::custom(
+        "OakPhotos",
+        iced::theme::Palette {
+            background: Color::from_rgb8(44, 43, 43),
+            text: Color::from_rgb8(197, 197, 197),
+            primary: Color::from_rgb8(183, 178, 151),
+            ..iced::theme::Palette::DARK
+        },
+    )
 }
 
 #[derive(Debug)]
@@ -25,7 +41,15 @@ struct App {
     selected: Option<usize>,
     full_view: bool,
     scanning: bool,
+    scan_pending: VecDeque<PathBuf>,
+    scan_photos: Vec<scan::Photo>,
+    scan_total: usize,
+    scan_done: usize,
+    scan_inflight: usize,
+    scan_generation: u64,
     deleting: bool,
+    undoing: bool,
+    undo: Vec<trash_ops::UndoItem>,
     status: String,
     scroll: f32,
     cell_width: f32,
@@ -42,15 +66,21 @@ struct LoadedPhoto {
 
 #[derive(Debug, Clone)]
 enum Message {
-    Scanned(Result<Vec<scan::Photo>, String>),
+    Enumerated(u64, Result<Vec<PathBuf>, String>),
+    MetadataBatch(u64, Result<Vec<scan::Photo>, String>, usize),
     Decoded(usize, u64, Result<decode::DecodedPhoto, String>),
-    Deleted(PathBuf, Result<(), String>),
+    Deleted(PathBuf, Result<trash_ops::DeleteOutcome, String>),
+    Restored(
+        trash_ops::UndoItem,
+        Result<(PathBuf, Option<scan::Photo>), String>,
+    ),
+    TrashOpened(Result<(), String>),
     Event(iced::Event),
     Scroll(f32),
+    ScrollbarScrolled(f32),
     Select(usize),
     Open(usize),
     BackToGrid,
-    DeleteSelected,
     CellWidthChanged(f32),
     CellWidthCommitted,
 }
@@ -58,48 +88,86 @@ enum Message {
 impl App {
     fn new() -> (Self, Task<Message>) {
         let roots: Vec<_> = std::env::args_os().skip(1).map(PathBuf::from).collect();
-        let scanning = !roots.is_empty();
-        let status = if scanning {
-            "Scanning metadata...".to_owned()
-        } else {
-            "Drop a directory here, or pass directories on the command line.".to_owned()
-        };
-        let app = Self {
+        let mut app = Self {
             photos: Vec::new(),
             loaded: HashMap::new(),
             loading: HashMap::new(),
             failed: HashSet::new(),
             selected: None,
             full_view: false,
-            scanning,
+            scanning: false,
+            scan_pending: VecDeque::new(),
+            scan_photos: Vec::new(),
+            scan_total: 0,
+            scan_done: 0,
+            scan_inflight: 0,
+            scan_generation: 0,
             deleting: false,
-            status,
+            undoing: false,
+            undo: Vec::new(),
+            status: "Drop a directory here, or pass directories on the command line.".to_owned(),
             scroll: 0.0,
-            cell_width: 280.0,
+            cell_width: 600.0,
             viewport: Size::new(1200.0, 800.0),
             generation: 0,
         };
-        let task = if scanning {
-            scan_task(roots)
-        } else {
+        let task = if roots.is_empty() {
             Task::none()
+        } else {
+            app.start_scan(roots)
         };
         (app, task)
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
         let task = match message {
-            Message::Scanned(result) => {
-                self.scanning = false;
+            Message::Enumerated(generation, result) if generation == self.scan_generation => {
                 match result {
-                    Ok(photos) => {
-                        self.photos = photos;
-                        self.status = format!("{} photos", self.photos.len());
+                    Ok(paths) => {
+                        self.scan_total = paths.len();
+                        self.scan_pending = paths.into();
+                        if self.scan_total == 0 {
+                            self.scanning = false;
+                            self.status = "0 photos".to_owned();
+                        }
                     }
-                    Err(error) => self.status = error,
+                    Err(error) => {
+                        self.scanning = false;
+                        self.status = error;
+                    }
                 }
                 Task::none()
             }
+            Message::Enumerated(_, _) => Task::none(),
+            Message::MetadataBatch(generation, result, processed)
+                if generation == self.scan_generation =>
+            {
+                self.scan_inflight -= 1;
+                self.scan_done += processed;
+                match result {
+                    Ok(photos) => self.scan_photos.extend(photos),
+                    Err(error) => {
+                        self.scanning = false;
+                        self.scan_generation = self.scan_generation.wrapping_add(1);
+                        self.scan_inflight = 0;
+                        self.status = error;
+                        return Task::none();
+                    }
+                }
+
+                // Publish the collection only after every metadata batch is complete.
+                if self.scan_done == self.scan_total
+                    && self.scan_pending.is_empty()
+                    && self.scan_inflight == 0
+                {
+                    scan::sort(&mut self.scan_photos);
+                    self.photos = std::mem::take(&mut self.scan_photos);
+                    self.scanning = false;
+                    self.status = format!("{} photos", self.photos.len());
+                }
+                Task::none()
+            }
+            Message::MetadataBatch(_, _, _) => Task::none(),
             Message::Decoded(index, generation, result) => {
                 if self.loading.get(&index) == Some(&generation) {
                     self.loading.remove(&index);
@@ -132,7 +200,16 @@ impl App {
             Message::Deleted(path, result) => {
                 self.deleting = false;
                 match result {
-                    Ok(()) => {
+                    Ok(outcome) => {
+                        let warning = match outcome {
+                            trash_ops::DeleteOutcome::Deleted(item) => {
+                                self.undo.push(item);
+                                None
+                            }
+                            trash_ops::DeleteOutcome::DeletedWithoutUndo(warning) => Some(warning),
+                        };
+
+                        // Remove the photo only after the operating system accepted it.
                         if let Some(index) = self.photos.iter().position(|photo| photo.path == path)
                         {
                             self.photos.remove(index);
@@ -143,16 +220,51 @@ impl App {
                             };
                             self.full_view = false;
                             self.reset_images();
-                            self.status = format!("{} photos", self.photos.len());
                         }
+                        self.status =
+                            warning.unwrap_or_else(|| format!("{} photos", self.photos.len()));
                     }
                     Err(error) => self.status = error,
+                }
+                self.scroll = self.scroll.clamp(0.0, self.max_scroll());
+                self.sync_scrollbar()
+            }
+            Message::Restored(item, result) => {
+                self.undoing = false;
+                match result {
+                    Ok((path, Some(photo))) => {
+                        self.photos.push(photo);
+                        scan::sort(&mut self.photos);
+                        self.selected = self.photos.iter().position(|photo| photo.path == path);
+                        self.reset_images();
+                        self.status = format!("{} photos", self.photos.len());
+                    }
+                    Ok((path, None)) => {
+                        self.status = format!(
+                            "Restored {}, but could not read its metadata",
+                            path.display()
+                        );
+                    }
+                    Err(error) => {
+                        self.undo.push(item);
+                        self.status = error;
+                    }
+                }
+                Task::none()
+            }
+            Message::TrashOpened(result) => {
+                if let Err(error) = result {
+                    self.status = error;
                 }
                 Task::none()
             }
             Message::Event(event) => self.handle_event(event),
             Message::Scroll(delta) => {
                 self.scroll = (self.scroll + delta).clamp(0.0, self.max_scroll());
+                self.sync_scrollbar()
+            }
+            Message::ScrollbarScrolled(scroll) => {
+                self.scroll = scroll.clamp(0.0, self.max_scroll());
                 Task::none()
             }
             Message::Select(index) => {
@@ -168,13 +280,12 @@ impl App {
             Message::BackToGrid => {
                 self.full_view = false;
                 self.reset_images();
-                Task::none()
+                self.sync_scrollbar()
             }
-            Message::DeleteSelected => self.delete_selected(),
             Message::CellWidthChanged(width) => {
                 self.cell_width = width;
                 self.scroll = self.scroll.clamp(0.0, self.max_scroll());
-                Task::none()
+                self.sync_scrollbar()
             }
             Message::CellWidthCommitted => {
                 self.reset_images();
@@ -182,29 +293,38 @@ impl App {
             }
         };
 
-        Task::batch([task, self.schedule_decodes()])
+        Task::batch([task, self.schedule_scan(), self.schedule_decodes()])
     }
 
     fn view(&self) -> Element<'_, Message> {
+        if self.scanning {
+            let maximum = self.scan_total.max(1) as f32;
+            let progress = container(progress_bar(
+                0.0..=maximum,
+                self.scan_done.min(self.scan_total) as f32,
+            ))
+            .width(400);
+            return container(progress).center_x(Fill).center_y(Fill).into();
+        }
         if self.full_view {
             return self.full_view();
         }
 
-        let delete = button("Trash").on_press_maybe(
-            self.selected
-                .filter(|_| !self.deleting)
-                .map(|_| Message::DeleteSelected),
-        );
         let toolbar = row![
             text(&self.status),
             slider(120.0..=1200.0, self.cell_width, Message::CellWidthChanged)
                 .step(10.0)
-                .on_release(Message::CellWidthCommitted),
-            delete,
+                .on_release(Message::CellWidthCommitted)
+                .width(240),
         ]
         .spacing(12)
-        .padding(10)
+        .padding(8)
+        .height(42)
         .align_y(iced::Alignment::Center);
+        let toolbar = container(toolbar).width(Fill).style(|_| container::Style {
+            background: Some(Color::from_rgb8(64, 64, 64).into()),
+            ..container::Style::default()
+        });
 
         let grid = canvas(GridCanvas {
             photos: &self.photos,
@@ -215,22 +335,31 @@ impl App {
         })
         .width(Fill)
         .height(Fill);
-        column![toolbar, grid].into()
+        let scrollbar = scrollable(space().height(grid_height(
+            self.photos.len(),
+            self.grid_width(),
+            self.cell_width,
+        )))
+        .id(iced::widget::Id::new("grid-scrollbar"))
+        .width(10)
+        .height(Fill)
+        .on_scroll(|viewport| Message::ScrollbarScrolled(viewport.absolute_offset().y));
+        column![toolbar, row![grid, scrollbar]].into()
     }
 
     fn full_view(&self) -> Element<'_, Message> {
         let toolbar = row![
             button("Grid").on_press(Message::BackToGrid),
-            button("Trash").on_press_maybe(
-                self.selected
-                    .filter(|_| !self.deleting)
-                    .map(|_| Message::DeleteSelected)
-            ),
             text(&self.status),
         ]
         .spacing(12)
-        .padding(10)
+        .padding(8)
+        .height(42)
         .align_y(iced::Alignment::Center);
+        let toolbar = container(toolbar).width(Fill).style(|_| container::Style {
+            background: Some(Color::from_rgb8(64, 64, 64).into()),
+            ..container::Style::default()
+        });
 
         let content: Element<'_, Message> =
             if let Some(photo) = self.selected.and_then(|index| self.loaded.get(&index)) {
@@ -255,24 +384,47 @@ impl App {
     fn handle_event(&mut self, event: iced::Event) -> Task<Message> {
         match event {
             iced::Event::Window(iced::window::Event::FileDropped(path)) if path.is_dir() => {
-                self.photos.clear();
-                self.selected = None;
-                self.full_view = false;
-                self.scanning = true;
-                self.status = "Scanning metadata...".to_owned();
-                self.reset_images();
-                scan_task(vec![path])
+                self.start_scan(vec![path])
             }
             iced::Event::Window(
                 iced::window::Event::Opened { size, .. } | iced::window::Event::Resized(size),
             ) => {
                 self.viewport = size;
+                self.scroll = self.scroll.clamp(0.0, self.max_scroll());
                 if self.full_view {
                     self.reset_images();
+                    Task::none()
+                } else {
+                    self.sync_scrollbar()
                 }
-                Task::none()
             }
-            iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, .. }) => {
+            iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, modifiers, .. })
+                if !self.scanning =>
+            {
+                if modifiers.command() && key.as_ref() == Key::Character("z") {
+                    return self.undo_delete();
+                }
+                if modifiers.command() && modifiers.shift() && key.as_ref() == Key::Character("t") {
+                    return Task::perform(
+                        async {
+                            tokio::task::spawn_blocking(trash_ops::open_system_trash)
+                                .await
+                                .map_err(|error| error.to_string())
+                                .and_then(|result| result)
+                        },
+                        Message::TrashOpened,
+                    );
+                }
+
+                #[cfg(target_os = "macos")]
+                let delete =
+                    modifiers.command() && key.as_ref() == Key::Named(key::Named::Backspace);
+                #[cfg(not(target_os = "macos"))]
+                let delete = key.as_ref() == Key::Named(key::Named::Delete);
+                if delete {
+                    return self.delete_selected();
+                }
+
                 match key.as_ref() {
                     Key::Named(key::Named::Escape) if self.full_view => {
                         self.full_view = false;
@@ -284,8 +436,21 @@ impl App {
                             self.reset_images();
                         }
                     }
-                    Key::Named(key::Named::Delete | key::Named::Backspace) => {
-                        return self.delete_selected();
+                    Key::Named(
+                        named @ (key::Named::ArrowLeft
+                        | key::Named::ArrowRight
+                        | key::Named::ArrowUp
+                        | key::Named::ArrowDown
+                        | key::Named::PageUp
+                        | key::Named::PageDown
+                        | key::Named::Home
+                        | key::Named::End),
+                    ) => {
+                        let grid = !self.full_view;
+                        self.navigate(named);
+                        if grid {
+                            return self.sync_scrollbar();
+                        }
                     }
                     _ => {}
                 }
@@ -293,6 +458,47 @@ impl App {
             }
             _ => Task::none(),
         }
+    }
+
+    fn start_scan(&mut self, roots: Vec<PathBuf>) -> Task<Message> {
+        self.scan_generation = self.scan_generation.wrapping_add(1);
+        self.photos.clear();
+        self.selected = None;
+        self.full_view = false;
+        self.scanning = true;
+        self.scan_pending.clear();
+        self.scan_photos.clear();
+        self.scan_total = 0;
+        self.scan_done = 0;
+        self.scan_inflight = 0;
+        self.scroll = 0.0;
+        self.reset_images();
+        enumerate_task(self.scan_generation, roots)
+    }
+
+    fn schedule_scan(&mut self) -> Task<Message> {
+        if !self.scanning || self.scan_total == 0 {
+            return Task::none();
+        }
+
+        // Small batches keep the progress bar moving without flooding the executor.
+        let mut tasks = Vec::new();
+        while self.scan_inflight < 4 && !self.scan_pending.is_empty() {
+            let count = self.scan_pending.len().min(64);
+            let paths: Vec<_> = self.scan_pending.drain(..count).collect();
+            let generation = self.scan_generation;
+            self.scan_inflight += 1;
+            tasks.push(Task::perform(
+                async move {
+                    let result = tokio::task::spawn_blocking(move || scan::read_photos(paths))
+                        .await
+                        .map_err(|error| error.to_string());
+                    (generation, result, count)
+                },
+                |(generation, result, count)| Message::MetadataBatch(generation, result, count),
+            ));
+        }
+        Task::batch(tasks)
     }
 
     fn delete_selected(&mut self) -> Task<Message> {
@@ -312,14 +518,77 @@ impl App {
         Task::perform(
             async move {
                 let delete_path = path.clone();
-                let result = tokio::task::spawn_blocking(move || trash::delete(delete_path))
+                let result = tokio::task::spawn_blocking(move || trash_ops::delete(&delete_path))
                     .await
                     .map_err(|error| error.to_string())
-                    .and_then(|result| result.map_err(|error| error.to_string()));
+                    .and_then(|result| result);
                 (path, result)
             },
             |(path, result)| Message::Deleted(path, result),
         )
+    }
+
+    fn undo_delete(&mut self) -> Task<Message> {
+        if self.undoing {
+            return Task::none();
+        }
+        let Some(item) = self.undo.pop() else {
+            return Task::none();
+        };
+
+        self.undoing = true;
+        let task_item = item.clone();
+        Task::perform(
+            async move {
+                let result = tokio::task::spawn_blocking(move || {
+                    let path = trash_ops::restore(&task_item)?;
+                    let photo = scan::read_photos(vec![path.clone()]).pop();
+                    Ok((path, photo))
+                })
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|result| result);
+                (item, result)
+            },
+            |(item, result)| Message::Restored(item, result),
+        )
+    }
+
+    fn navigate(&mut self, named: key::Named) {
+        if self.photos.is_empty() {
+            return;
+        }
+        let columns = columns(self.grid_width(), self.cell_width);
+        let visible_rows = (self.grid_height() / (self.cell_width + 12.0))
+            .floor()
+            .max(1.0) as usize;
+        let first_visible = (self.scroll / (self.cell_width + 12.0)).floor() as usize * columns;
+        let current = self
+            .selected
+            .unwrap_or(first_visible.min(self.photos.len() - 1));
+        self.selected = Some(navigation_target(
+            current,
+            self.photos.len(),
+            columns,
+            visible_rows,
+            named,
+        ));
+
+        if self.full_view {
+            self.reset_images();
+            return;
+        }
+
+        // Keep a keyboard-selected row inside the visible grid area.
+        let selected = self.selected.unwrap();
+        let top = (selected / columns) as f32 * (self.cell_width + 12.0);
+        let bottom = top + self.cell_width + 12.0;
+        if top < self.scroll {
+            self.scroll = top;
+        } else if bottom > self.scroll + self.grid_height() {
+            self.scroll = bottom - self.grid_height();
+        }
+        self.scroll = self.scroll.clamp(0.0, self.max_scroll());
     }
 
     fn reset_images(&mut self) {
@@ -341,19 +610,19 @@ impl App {
             (
                 index..index + 1,
                 self.viewport.width.max(1.0) as u32,
-                (self.viewport.height - 60.0).max(1.0) as u32,
+                self.grid_height().max(1.0) as u32,
             )
         } else {
             (
                 resident_range(
                     self.photos.len(),
-                    self.viewport.width,
-                    self.viewport.height - 60.0,
+                    self.grid_width(),
+                    self.grid_height(),
                     self.scroll,
                     self.cell_width,
                 ),
-                (self.cell_width - 12.0).max(1.0) as u32,
-                (self.cell_width - 36.0).max(1.0) as u32,
+                (self.cell_width - 16.0).max(1.0) as u32,
+                (self.cell_width - 30.0).max(1.0) as u32,
             )
         };
 
@@ -391,22 +660,40 @@ impl App {
         Task::batch(tasks)
     }
 
+    fn grid_width(&self) -> f32 {
+        (self.viewport.width - 10.0).max(1.0)
+    }
+
+    fn grid_height(&self) -> f32 {
+        (self.viewport.height - 42.0).max(1.0)
+    }
+
     fn max_scroll(&self) -> f32 {
-        (grid_height(self.photos.len(), self.viewport.width, self.cell_width)
-            - (self.viewport.height - 60.0).max(0.0))
-        .max(0.0)
+        (grid_height(self.photos.len(), self.grid_width(), self.cell_width) - self.grid_height())
+            .max(0.0)
+    }
+
+    fn sync_scrollbar(&self) -> Task<Message> {
+        iced::widget::operation::scroll_to(
+            iced::widget::Id::new("grid-scrollbar"),
+            iced::widget::operation::AbsoluteOffset {
+                x: 0.0,
+                y: self.scroll,
+            },
+        )
     }
 }
 
-fn scan_task(roots: Vec<PathBuf>) -> Task<Message> {
+fn enumerate_task(generation: u64, roots: Vec<PathBuf>) -> Task<Message> {
     Task::perform(
         async move {
-            tokio::task::spawn_blocking(move || scan::scan(roots))
+            let result = tokio::task::spawn_blocking(move || scan::enumerate(roots))
                 .await
                 .map_err(|error| error.to_string())
-                .and_then(|result| result)
+                .and_then(|result| result);
+            (generation, result)
         },
-        Message::Scanned,
+        |(generation, result)| Message::Enumerated(generation, result),
     )
 }
 
@@ -416,9 +703,14 @@ fn columns(viewport_width: f32, cell_width: f32) -> usize {
         .max(1.0) as usize
 }
 
+fn grid_left(viewport_width: f32, cell_width: f32) -> f32 {
+    let width = columns(viewport_width, cell_width) as f32 * (cell_width + 12.0);
+    ((viewport_width - width) / 2.0).max(0.0)
+}
+
 fn grid_height(count: usize, viewport_width: f32, cell_width: f32) -> f32 {
     let rows = count.div_ceil(columns(viewport_width, cell_width));
-    rows as f32 * (cell_width + 32.0)
+    rows as f32 * (cell_width + 12.0)
 }
 
 fn resident_range(
@@ -429,12 +721,33 @@ fn resident_range(
     cell_width: f32,
 ) -> std::ops::Range<usize> {
     let columns = columns(viewport_width, cell_width);
-    let row_height = cell_width + 32.0;
+    let row_height = cell_width + 12.0;
     let first_row = (scroll / row_height).floor().max(0.0) as usize;
     let last_row = ((scroll + viewport_height) / row_height).ceil() as usize;
     let first = first_row.saturating_sub(2) * columns;
     let end = ((last_row + 2) * columns).min(count);
     first.min(end)..end
+}
+
+fn navigation_target(
+    current: usize,
+    count: usize,
+    columns: usize,
+    visible_rows: usize,
+    named: key::Named,
+) -> usize {
+    let page = columns * visible_rows;
+    match named {
+        key::Named::ArrowLeft => current.saturating_sub(1),
+        key::Named::ArrowRight => (current + 1).min(count - 1),
+        key::Named::ArrowUp => current.saturating_sub(columns),
+        key::Named::ArrowDown => (current + columns).min(count - 1),
+        key::Named::PageUp => current.saturating_sub(page),
+        key::Named::PageDown => (current + page).min(count - 1),
+        key::Named::Home => 0,
+        key::Named::End => count - 1,
+        _ => current,
+    }
 }
 
 struct GridCanvas<'a> {
@@ -471,9 +784,22 @@ impl canvas::Program<Message> for GridCanvas<'_> {
         if let canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) = event {
             let position = cursor.position_in(bounds)?;
             let columns = columns(bounds.width, self.cell_width);
-            let column = (position.x / (self.cell_width + 12.0)).floor() as usize;
-            let row = ((position.y + self.scroll) / (self.cell_width + 32.0)).floor() as usize;
-            if column >= columns {
+            let left = grid_left(bounds.width, self.cell_width);
+            if position.x < left {
+                return None;
+            }
+            let x = position.x - left;
+            let y = position.y + self.scroll;
+            let column = (x / (self.cell_width + 12.0)).floor() as usize;
+            let row = (y / (self.cell_width + 12.0)).floor() as usize;
+            let card_x = x - column as f32 * (self.cell_width + 12.0);
+            let card_y = y - row as f32 * (self.cell_width + 12.0);
+            if column >= columns
+                || card_x < 6.0
+                || card_x > self.cell_width + 6.0
+                || card_y < 6.0
+                || card_y > self.cell_width + 6.0
+            {
                 return None;
             }
             let index = row * columns + column;
@@ -505,7 +831,7 @@ impl canvas::Program<Message> for GridCanvas<'_> {
         _cursor: mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
         let mut frame = canvas::Frame::new(renderer, bounds.size());
-        frame.fill_rectangle(Point::ORIGIN, bounds.size(), Color::from_rgb8(22, 22, 22));
+        frame.fill_rectangle(Point::ORIGIN, bounds.size(), Color::from_rgb8(44, 43, 43));
 
         let range = resident_range(
             self.photos.len(),
@@ -515,19 +841,26 @@ impl canvas::Program<Message> for GridCanvas<'_> {
             self.cell_width,
         );
         let columns = columns(bounds.width, self.cell_width);
+        let left = grid_left(bounds.width, self.cell_width);
         for index in range {
             let row = index / columns;
             let column = index % columns;
-            let x = column as f32 * (self.cell_width + 12.0);
-            let y = row as f32 * (self.cell_width + 32.0) - self.scroll;
-            let image_bounds = Rectangle::new(
-                Point::new(x + 6.0, y + 6.0),
-                Size::new(self.cell_width - 12.0, self.cell_width - 36.0),
-            );
+            let x = left + column as f32 * (self.cell_width + 12.0) + 6.0;
+            let y = row as f32 * (self.cell_width + 12.0) - self.scroll + 6.0;
+            let selected = self.selected == Some(index);
             frame.fill_rectangle(
-                image_bounds.position(),
-                image_bounds.size(),
-                Color::from_rgb8(42, 42, 42),
+                Point::new(x, y),
+                Size::new(self.cell_width, self.cell_width),
+                if selected {
+                    Color::from_rgb8(183, 178, 151)
+                } else {
+                    Color::from_rgb8(232, 232, 232)
+                },
+            );
+
+            let image_bounds = Rectangle::new(
+                Point::new(x + 8.0, y + 22.0),
+                Size::new(self.cell_width - 16.0, self.cell_width - 30.0),
             );
 
             if let Some(photo) = self.loaded.get(&index) {
@@ -547,15 +880,6 @@ impl canvas::Program<Message> for GridCanvas<'_> {
                 frame.draw_image(fitted, canvas::Image::new(photo.handle.clone()));
             }
 
-            if self.selected == Some(index) {
-                frame.stroke_rectangle(
-                    Point::new(x + 2.0, y + 2.0),
-                    Size::new(self.cell_width - 4.0, self.cell_width - 4.0),
-                    canvas::Stroke::default()
-                        .with_color(Color::from_rgb8(80, 160, 255))
-                        .with_width(3.0),
-                );
-            }
             frame.fill_text(canvas::Text {
                 content: self.photos[index]
                     .path
@@ -563,10 +887,14 @@ impl canvas::Program<Message> for GridCanvas<'_> {
                     .unwrap_or_default()
                     .to_string_lossy()
                     .into_owned(),
-                position: Point::new(x + 6.0, y + self.cell_width - 23.0),
-                color: Color::WHITE,
-                size: iced::Pixels(14.0),
-                max_width: self.cell_width - 12.0,
+                position: Point::new(x + 3.0, y + 2.0),
+                color: if selected {
+                    Color::from_rgb8(44, 43, 43)
+                } else {
+                    Color::from_rgb8(92, 92, 92)
+                },
+                size: iced::Pixels(9.0),
+                max_width: self.cell_width - 6.0,
                 ..canvas::Text::default()
             });
         }
@@ -596,5 +924,23 @@ mod tests {
         assert!(range.start > 0);
         assert!(range.end < count);
         assert!(range.len() < 100);
+    }
+
+    #[test]
+    fn page_down_moves_by_one_visible_page() {
+        //
+        // Arrange
+        //
+        let current = 5;
+
+        //
+        // Act
+        //
+        let target = navigation_target(current, 100, 4, 3, key::Named::PageDown);
+
+        //
+        // Assert
+        //
+        assert_eq!(target, 17);
     }
 }

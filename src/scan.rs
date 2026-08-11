@@ -11,7 +11,7 @@ pub struct Photo {
     pub orientation: u8,
 }
 
-pub fn scan(roots: Vec<PathBuf>) -> Result<Vec<Photo>, String> {
+pub fn enumerate(roots: Vec<PathBuf>) -> Result<Vec<PathBuf>, String> {
     let mut paths = Vec::new();
     let mut seen = HashSet::new();
 
@@ -31,15 +31,21 @@ pub fn scan(roots: Vec<PathBuf>) -> Result<Vec<Photo>, String> {
         }
     }
 
+    Ok(paths)
+}
+
+pub fn read_photos(paths: Vec<PathBuf>) -> Vec<Photo> {
     // EXIF readers seek directly to metadata; file timestamps are cheap fallbacks.
-    let mut photos: Vec<_> = paths.par_iter().filter_map(read_photo).collect();
+    paths.par_iter().filter_map(read_photo).collect()
+}
+
+pub fn sort(photos: &mut [Photo]) {
     photos.sort_unstable_by(|left, right| {
         right
             .timestamp
             .cmp(&left.timestamp)
             .then_with(|| left.path.cmp(&right.path))
     });
-    Ok(photos)
 }
 
 pub fn is_supported(path: &Path) -> bool {
