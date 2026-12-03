@@ -1,7 +1,8 @@
 # OakPhotos
 
-Browse JPEG and HEIC/HEIF photos from multiple folders in one grid, sorted by
-capture time. OakPhotos scans subfolders and keeps thumbnails in memory.
+OakPhotos is a high-performance photo viewer for JPEG and HEIC/HEIF images.
+It scans folders and subfolders into one grid sorted by capture time and keeps
+thumbnails in memory as you browse.
 
 <img src="docs/oakphotos.jpeg" width="640" alt="OakPhotos showing mountain and forest photos in a two-column grid">
 
