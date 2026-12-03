@@ -1,11 +1,13 @@
 mod decode;
 mod scan;
+mod settings;
 mod trash_ops;
 
 use iced::keyboard::{Key, key};
 use iced::mouse;
 use iced::widget::{
-    button, canvas, column, container, image, progress_bar, row, scrollable, slider, space, text,
+    button, canvas, column, container, image, pick_list, progress_bar, row, scrollable, slider,
+    space, text,
 };
 use iced::{Color, ContentFit, Element, Fill, Point, Rectangle, Size, Task, Theme};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -13,11 +15,31 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 fn main() -> iced::Result {
-    iced::application(App::new, App::update, App::view)
-        .title("OakPhotos")
-        .theme(app_theme)
-        .subscription(App::subscription)
-        .run()
+    let settings_path = settings::path();
+    let settings = match &settings_path {
+        Some(path) => settings::Settings::load(path).unwrap_or_else(|error| {
+            eprintln!("Could not load settings from {}: {error}", path.display());
+            settings::Settings::default()
+        }),
+        None => {
+            eprintln!("Could not locate the settings directory");
+            settings::Settings::default()
+        }
+    };
+    iced::application(
+        move || App::new(settings, settings_path.clone()),
+        App::update,
+        App::view,
+    )
+    .title("OakPhotos")
+    .theme(app_theme)
+    .subscription(App::subscription)
+    .window(iced::window::Settings {
+        size: settings.window_size,
+        position: iced::window::Position::Centered,
+        ..iced::window::Settings::default()
+    })
+    .run()
 }
 
 fn app_theme(_app: &App) -> Theme {
@@ -34,7 +56,10 @@ fn app_theme(_app: &App) -> Theme {
 
 #[derive(Debug)]
 struct App {
+    settings_path: Option<PathBuf>,
     photos: Vec<scan::Photo>,
+    sort_by: scan::SortBy,
+    descending: bool,
     loaded: HashMap<usize, LoadedPhoto>,
     loading: HashMap<usize, u64>,
     failed: HashSet<usize>,
@@ -47,6 +72,7 @@ struct App {
     scan_done: usize,
     scan_inflight: usize,
     scan_generation: u64,
+    directory_drop: DirectoryDrop,
     deleting: bool,
     undoing: bool,
     undo: Vec<trash_ops::UndoItem>,
@@ -62,6 +88,41 @@ struct LoadedPhoto {
     handle: iced::widget::image::Handle,
     width: u32,
     height: u32,
+}
+
+#[derive(Debug, Default)]
+struct DirectoryDrop {
+    roots: Vec<PathBuf>,
+    started: bool,
+}
+
+impl DirectoryDrop {
+    fn hover(&mut self, path: PathBuf) {
+        // The first hover after a completed drop begins a new gesture.
+        if self.started {
+            self.roots.clear();
+            self.started = false;
+        }
+        if !self.roots.contains(&path) {
+            self.roots.push(path);
+        }
+    }
+
+    fn drop(&mut self, path: PathBuf) -> Option<Vec<PathBuf>> {
+        if self.started {
+            return None;
+        }
+        if !self.roots.contains(&path) {
+            self.roots.push(path);
+        }
+        self.started = true;
+        Some(self.roots.clone())
+    }
+
+    fn leave(&mut self) {
+        self.roots.clear();
+        self.started = false;
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -83,13 +144,18 @@ enum Message {
     BackToGrid,
     CellWidthChanged(f32),
     CellWidthCommitted,
+    SortByChanged(scan::SortBy),
+    SortDirectionToggled,
 }
 
 impl App {
-    fn new() -> (Self, Task<Message>) {
+    fn new(settings: settings::Settings, settings_path: Option<PathBuf>) -> (Self, Task<Message>) {
         let roots: Vec<_> = std::env::args_os().skip(1).map(PathBuf::from).collect();
         let mut app = Self {
+            settings_path,
             photos: Vec::new(),
+            sort_by: settings.sort_by,
+            descending: settings.descending,
             loaded: HashMap::new(),
             loading: HashMap::new(),
             failed: HashSet::new(),
@@ -102,13 +168,14 @@ impl App {
             scan_done: 0,
             scan_inflight: 0,
             scan_generation: 0,
+            directory_drop: DirectoryDrop::default(),
             deleting: false,
             undoing: false,
             undo: Vec::new(),
             status: "Drop a directory here, or pass directories on the command line.".to_owned(),
             scroll: 0.0,
-            cell_width: 600.0,
-            viewport: Size::new(1200.0, 800.0),
+            cell_width: settings.cell_width,
+            viewport: settings.window_size,
             generation: 0,
         };
         let task = if roots.is_empty() {
@@ -160,7 +227,7 @@ impl App {
                     && self.scan_pending.is_empty()
                     && self.scan_inflight == 0
                 {
-                    scan::sort(&mut self.scan_photos);
+                    scan::sort(&mut self.scan_photos, self.sort_by, self.descending);
                     self.photos = std::mem::take(&mut self.scan_photos);
                     self.scanning = false;
                     self.status = format!("{} photos", self.photos.len());
@@ -234,7 +301,7 @@ impl App {
                 match result {
                     Ok((path, Some(photo))) => {
                         self.photos.push(photo);
-                        scan::sort(&mut self.photos);
+                        scan::sort(&mut self.photos, self.sort_by, self.descending);
                         self.selected = self.photos.iter().position(|photo| photo.path == path);
                         self.reset_images();
                         self.status = format!("{} photos", self.photos.len());
@@ -288,8 +355,19 @@ impl App {
                 self.sync_scrollbar()
             }
             Message::CellWidthCommitted => {
+                self.save_settings();
                 self.reset_images();
                 Task::none()
+            }
+            Message::SortByChanged(sort_by) => {
+                self.sort_by = sort_by;
+                self.save_settings();
+                self.sort_photos()
+            }
+            Message::SortDirectionToggled => {
+                self.descending = !self.descending;
+                self.save_settings();
+                self.sort_photos()
             }
         };
 
@@ -316,6 +394,25 @@ impl App {
                 .step(10.0)
                 .on_release(Message::CellWidthCommitted)
                 .width(240),
+            text("Sort by"),
+            pick_list(
+                [
+                    scan::SortBy::Filename,
+                    scan::SortBy::ExifTime,
+                    scan::SortBy::Created,
+                    scan::SortBy::Modified,
+                ],
+                Some(self.sort_by),
+                Message::SortByChanged,
+            )
+            .padding([2, 8]),
+            button(if self.descending {
+                "Descending"
+            } else {
+                "Ascending"
+            })
+            .on_press(Message::SortDirectionToggled)
+            .padding([2, 8]),
         ]
         .spacing(12)
         .padding(8)
@@ -383,13 +480,29 @@ impl App {
 
     fn handle_event(&mut self, event: iced::Event) -> Task<Message> {
         match event {
+            iced::Event::Window(iced::window::Event::FileHovered(path)) if path.is_dir() => {
+                self.directory_drop.hover(path);
+                Task::none()
+            }
             iced::Event::Window(iced::window::Event::FileDropped(path)) if path.is_dir() => {
-                self.start_scan(vec![path])
+                match self.directory_drop.drop(path) {
+                    Some(roots) => self.start_scan(roots),
+                    None => Task::none(),
+                }
+            }
+            iced::Event::Window(iced::window::Event::FilesHoveredLeft) => {
+                self.directory_drop.leave();
+                Task::none()
             }
             iced::Event::Window(
                 iced::window::Event::Opened { size, .. } | iced::window::Event::Resized(size),
             ) => {
+                // Some platforms report zero dimensions when the window is minimized.
+                if size.width <= 0.0 || size.height <= 0.0 {
+                    return Task::none();
+                }
                 self.viewport = size;
+                self.save_settings();
                 self.scroll = self.scroll.clamp(0.0, self.max_scroll());
                 if self.full_view {
                     self.reset_images();
@@ -589,6 +702,33 @@ impl App {
             self.scroll = bottom - self.grid_height();
         }
         self.scroll = self.scroll.clamp(0.0, self.max_scroll());
+    }
+
+    fn save_settings(&mut self) {
+        let Some(path) = &self.settings_path else {
+            return;
+        };
+        let settings = settings::Settings {
+            cell_width: self.cell_width,
+            sort_by: self.sort_by,
+            descending: self.descending,
+            window_size: self.viewport,
+        };
+        if let Err(error) = settings.save(path) {
+            self.status = format!("Could not save settings: {error}");
+            eprintln!("Could not save settings to {}: {error}", path.display());
+        }
+    }
+
+    fn sort_photos(&mut self) -> Task<Message> {
+        // Preserve selection by path and invalidate thumbnails indexed by the old order.
+        let selected = self.selected.map(|index| self.photos[index].path.clone());
+        scan::sort(&mut self.photos, self.sort_by, self.descending);
+        self.selected =
+            selected.and_then(|path| self.photos.iter().position(|photo| photo.path == path));
+        self.scroll = 0.0;
+        self.reset_images();
+        self.sync_scrollbar()
     }
 
     fn reset_images(&mut self) {
@@ -907,6 +1047,114 @@ mod tests {
     use super::*;
 
     #[test]
+    fn settings_survive_ui_changes_and_restart() {
+        //
+        // Arrange
+        //
+        let directory =
+            std::env::temp_dir().join(format!("oakphotos-app-settings-{}", std::process::id()));
+        let path = directory.join("settings.conf");
+        let (mut app, _) = App::new(settings::Settings::default(), Some(path.clone()));
+
+        //
+        // Act
+        //
+        let _ = app.update(Message::CellWidthChanged(420.0));
+        let _ = app.update(Message::CellWidthCommitted);
+        let thumbnail_size = settings::Settings::load(&path).unwrap().cell_width;
+        let _ = app.update(Message::SortByChanged(scan::SortBy::Created));
+        let sort_by = settings::Settings::load(&path).unwrap().sort_by;
+        let _ = app.update(Message::SortDirectionToggled);
+        let descending = settings::Settings::load(&path).unwrap().descending;
+        let _ = app.update(Message::Event(iced::Event::Window(
+            iced::window::Event::Resized(Size::new(1280.0, 720.0)),
+        )));
+        let _ = app.update(Message::Event(iced::Event::Window(
+            iced::window::Event::Resized(Size::ZERO),
+        )));
+        let settings = settings::Settings::load(&path).unwrap();
+        let (restored, _) = App::new(settings, None);
+        std::fs::remove_dir_all(directory).unwrap();
+
+        //
+        // Assert
+        //
+        assert_eq!(thumbnail_size, 420.0);
+        assert_eq!(sort_by, scan::SortBy::Created);
+        assert!(!descending);
+        assert_eq!(restored.cell_width, 420.0);
+        assert_eq!(restored.sort_by, scan::SortBy::Created);
+        assert!(!restored.descending);
+        assert_eq!(restored.viewport, Size::new(1280.0, 720.0));
+    }
+
+    #[test]
+    fn changing_sort_preserves_selection_and_rejects_old_thumbnails() {
+        //
+        // Arrange
+        //
+        let (mut app, _) = App::new(settings::Settings::default(), None);
+        app.scanning = false;
+        app.descending = false;
+        let photo = scan::Photo {
+            path: PathBuf::from("b.jpg"),
+            timestamp: 0,
+            created: std::time::UNIX_EPOCH,
+            modified: std::time::UNIX_EPOCH,
+            orientation: 1,
+        };
+        app.photos = vec![
+            photo.clone(),
+            scan::Photo {
+                path: PathBuf::from("a.jpg"),
+                ..photo
+            },
+        ];
+        app.selected = Some(0);
+        app.scroll = 100.0;
+        let generation = app.generation;
+        app.loaded.insert(
+            0,
+            LoadedPhoto {
+                handle: image::Handle::from_rgba(1, 1, vec![0, 0, 0, 255]),
+                width: 1,
+                height: 1,
+            },
+        );
+
+        //
+        // Act
+        //
+        let _ = app.update(Message::SortByChanged(scan::SortBy::Filename));
+        let _ = app.update(Message::Decoded(
+            0,
+            generation,
+            Ok(decode::DecodedPhoto {
+                pixels: vec![0, 0, 0, 255],
+                width: 1,
+                height: 1,
+            }),
+        ));
+
+        //
+        // Assert
+        //
+        assert_eq!(app.photos[0].path, PathBuf::from("a.jpg"));
+        assert_eq!(app.photos[1].path, PathBuf::from("b.jpg"));
+        assert_eq!(app.selected, Some(1));
+        assert_eq!(app.scroll, 0.0);
+        assert!(app.loaded.is_empty());
+        assert_eq!(app.generation, generation + 1);
+
+        // The direction control keeps the same photo selected when reversing order.
+        let _ = app.update(Message::SortDirectionToggled);
+        assert!(app.descending);
+        assert_eq!(app.photos[0].path, PathBuf::from("b.jpg"));
+        assert_eq!(app.photos[1].path, PathBuf::from("a.jpg"));
+        assert_eq!(app.selected, Some(0));
+    }
+
+    #[test]
     fn resident_range_is_bounded_around_the_viewport() {
         //
         // Arrange
@@ -942,5 +1190,30 @@ mod tests {
         // Assert
         //
         assert_eq!(target, 17);
+    }
+
+    #[test]
+    fn directories_from_one_drop_are_started_as_one_batch() {
+        //
+        // Arrange
+        //
+        let mut drop = DirectoryDrop::default();
+        drop.hover(PathBuf::from("first"));
+        drop.hover(PathBuf::from("second"));
+
+        //
+        // Act
+        //
+        let roots = drop.drop(PathBuf::from("first"));
+        let duplicate_event = drop.drop(PathBuf::from("second"));
+
+        //
+        // Assert
+        //
+        assert_eq!(
+            roots,
+            Some(vec![PathBuf::from("first"), PathBuf::from("second")])
+        );
+        assert_eq!(duplicate_event, None);
     }
 }

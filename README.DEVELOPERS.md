@@ -22,6 +22,16 @@ cargo build --release
 The executable is `target/release/oakphotos` on Linux and macOS, or
 `target\release\oakphotos.exe` on Windows.
 
+## macOS app bundle
+
+```sh
+make package
+open target/release/OakPhotos.app
+```
+
+This creates a self-contained `target/release/OakPhotos.app` that can also be
+opened from Finder or copied to `~/Applications`.
+
 ## Check
 
 ```sh

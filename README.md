@@ -1,6 +1,6 @@
 # OakPhotos
 
-A fast, stateless desktop viewer for local JPEG and HEIC/HEIF files. It combines
+A fast desktop viewer for local JPEG and HEIC/HEIF files. It combines
 one or more directories into a temporary, EXIF-date-sorted grid without creating
 a catalog or persistent thumbnail cache.
 
@@ -15,7 +15,14 @@ cargo run --release -- /path/to/photos /another/path
 ```
 
 With no directory arguments, drop a directory onto the window. Use the slider to
-change grid size. The arrow, Page Up, Page Down, Home, and End keys navigate;
+change grid size. The sort dropdown selects filename, EXIF capture time, file
+creation time, or file modified time; the adjacent button switches ascending and
+descending order. The default is EXIF time, newest first. Missing EXIF time falls
+back to creation time, then modified time. Missing creation time falls back to
+modified time. Filename sorting is case-sensitive and uses the name without its
+directory; ties use the full path alphabetically.
+
+The arrow, Page Up, Page Down, Home, and End keys navigate;
 double-click or Enter opens a photo; and Escape returns to the grid.
 
 Delete moves the selected photo to the system Trash or Recycle Bin. On macOS use
@@ -25,3 +32,15 @@ lasts only for the current app session.
 
 The first build requires internet access to download the pinned codec sources.
 See [README.DEVELOPERS.md](README.DEVELOPERS.md) for build prerequisites.
+
+## Settings
+
+Thumbnail size, sort field and direction, and window size are saved automatically
+in a small `key=value` text file. No photo catalog or thumbnail cache is stored.
+
+- Linux: `~/.config/oakphotos/settings.conf` (or `$XDG_CONFIG_HOME/oakphotos/settings.conf`)
+- macOS: `~/Library/Application Support/oakphotos/settings.conf`
+- Windows: `%APPDATA%\oakphotos\settings.conf`
+
+Missing or invalid values use the defaults. You can delete the file while the
+app is closed to reset all settings.
