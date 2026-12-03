@@ -1,6 +1,6 @@
 # OakPhotos
 
-OakPhotos is a high-performance photo viewer for JPEG and HEIC/HEIF images.
+OakPhotos is a lightweight, high-performance photo viewer for JPEG and HEIC/HEIF images.
 It scans folders and subfolders into one grid sorted by capture time and keeps
 thumbnails in memory as you browse.
 
