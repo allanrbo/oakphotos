@@ -3,6 +3,7 @@ mod scan;
 mod settings;
 mod trash_ops;
 
+use iced::futures::SinkExt;
 use iced::keyboard::{Key, key};
 use iced::mouse;
 use iced::widget::{
@@ -10,7 +11,7 @@ use iced::widget::{
     space, text,
 };
 use iced::{Color, ContentFit, Element, Fill, Point, Rectangle, Size, Task, Theme};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -61,20 +62,16 @@ struct App {
     sort_by: scan::SortBy,
     descending: bool,
     loaded: HashMap<usize, LoadedPhoto>,
-    loading: HashMap<usize, u64>,
+    loading: HashSet<(usize, u64)>,
     failed: HashSet<usize>,
     selected: Option<usize>,
     full_view: bool,
-    scanning: bool,
-    scan_pending: VecDeque<PathBuf>,
-    scan_photos: Vec<scan::Photo>,
-    scan_total: usize,
-    scan_done: usize,
-    scan_inflight: usize,
+    roots: Vec<PathBuf>,
+    scan: Option<iced::task::Handle>,
+    scan_progress: f32,
     scan_generation: u64,
     directory_drop: DirectoryDrop,
-    deleting: bool,
-    undoing: bool,
+    trash_busy: bool,
     undo: Vec<trash_ops::UndoItem>,
     status: String,
     scroll: f32,
@@ -127,14 +124,12 @@ impl DirectoryDrop {
 
 #[derive(Debug, Clone)]
 enum Message {
-    Enumerated(u64, Result<Vec<PathBuf>, String>),
-    MetadataBatch(u64, Result<Vec<scan::Photo>, String>, usize),
+    ScanProgress(u64, f32),
+    Scanned(u64, Result<scan::Collection, String>),
     Decoded(usize, u64, Result<decode::DecodedPhoto, String>),
     Deleted(PathBuf, Result<trash_ops::DeleteOutcome, String>),
-    Restored(
-        trash_ops::UndoItem,
-        Result<(PathBuf, Option<scan::Photo>), String>,
-    ),
+    Restored(PathBuf, Option<scan::Photo>),
+    RestoreFailed(trash_ops::UndoItem, String),
     TrashOpened(Result<(), String>),
     Event(iced::Event),
     Scroll(f32),
@@ -157,20 +152,16 @@ impl App {
             sort_by: settings.sort_by,
             descending: settings.descending,
             loaded: HashMap::new(),
-            loading: HashMap::new(),
+            loading: HashSet::new(),
             failed: HashSet::new(),
             selected: None,
             full_view: false,
-            scanning: false,
-            scan_pending: VecDeque::new(),
-            scan_photos: Vec::new(),
-            scan_total: 0,
-            scan_done: 0,
-            scan_inflight: 0,
+            roots: Vec::new(),
+            scan: None,
+            scan_progress: 0.0,
             scan_generation: 0,
             directory_drop: DirectoryDrop::default(),
-            deleting: false,
-            undoing: false,
+            trash_busy: false,
             undo: Vec::new(),
             status: "Drop a directory here, or pass directories on the command line.".to_owned(),
             scroll: 0.0,
@@ -188,57 +179,33 @@ impl App {
 
     fn update(&mut self, message: Message) -> Task<Message> {
         let task = match message {
-            Message::Enumerated(generation, result) if generation == self.scan_generation => {
+            Message::ScanProgress(generation, progress) => {
+                if generation == self.scan_generation {
+                    self.scan_progress = progress;
+                }
+                Task::none()
+            }
+            Message::Scanned(generation, result) => {
+                if generation != self.scan_generation {
+                    return Task::none();
+                }
+                self.scan = None;
                 match result {
-                    Ok(paths) => {
-                        self.scan_total = paths.len();
-                        self.scan_pending = paths.into();
-                        if self.scan_total == 0 {
-                            self.scanning = false;
-                            self.status = "0 photos".to_owned();
+                    Ok(collection) => {
+                        self.roots = collection.roots;
+                        self.photos = collection.photos;
+                        self.status = format!("{} photos", self.photos.len());
+                        if collection.skipped > 0 {
+                            self.status
+                                .push_str(&format!(", {} entries skipped", collection.skipped));
                         }
                     }
-                    Err(error) => {
-                        self.scanning = false;
-                        self.status = error;
-                    }
+                    Err(error) => self.status = error,
                 }
                 Task::none()
             }
-            Message::Enumerated(_, _) => Task::none(),
-            Message::MetadataBatch(generation, result, processed)
-                if generation == self.scan_generation =>
-            {
-                self.scan_inflight -= 1;
-                self.scan_done += processed;
-                match result {
-                    Ok(photos) => self.scan_photos.extend(photos),
-                    Err(error) => {
-                        self.scanning = false;
-                        self.scan_generation = self.scan_generation.wrapping_add(1);
-                        self.scan_inflight = 0;
-                        self.status = error;
-                        return Task::none();
-                    }
-                }
-
-                // Publish the collection only after every metadata batch is complete.
-                if self.scan_done == self.scan_total
-                    && self.scan_pending.is_empty()
-                    && self.scan_inflight == 0
-                {
-                    scan::sort(&mut self.scan_photos, self.sort_by, self.descending);
-                    self.photos = std::mem::take(&mut self.scan_photos);
-                    self.scanning = false;
-                    self.status = format!("{} photos", self.photos.len());
-                }
-                Task::none()
-            }
-            Message::MetadataBatch(_, _, _) => Task::none(),
             Message::Decoded(index, generation, result) => {
-                if self.loading.get(&index) == Some(&generation) {
-                    self.loading.remove(&index);
-                }
+                self.loading.remove(&(index, generation));
                 if generation == self.generation {
                     match result {
                         Ok(photo) => {
@@ -265,7 +232,7 @@ impl App {
                 Task::none()
             }
             Message::Deleted(path, result) => {
-                self.deleting = false;
+                self.trash_busy = false;
                 match result {
                     Ok(outcome) => {
                         let warning = match outcome {
@@ -275,6 +242,10 @@ impl App {
                             }
                             trash_ops::DeleteOutcome::DeletedWithoutUndo(warning) => Some(warning),
                         };
+
+                        if self.scan.is_some() {
+                            return self.start_scan(self.roots.clone());
+                        }
 
                         // Remove the photo only after the operating system accepted it.
                         if let Some(index) = self.photos.iter().position(|photo| photo.path == path)
@@ -296,27 +267,30 @@ impl App {
                 self.scroll = self.scroll.clamp(0.0, self.max_scroll());
                 self.sync_scrollbar()
             }
-            Message::Restored(item, result) => {
-                self.undoing = false;
-                match result {
-                    Ok((path, Some(photo))) => {
+            Message::Restored(path, photo) => {
+                self.trash_busy = false;
+                if self.scan.is_some() {
+                    return self.start_scan(self.roots.clone());
+                }
+                self.status = format!("Restored {}", path.display());
+                if let Some(photo) = photo {
+                    if self.roots.iter().any(|root| path.starts_with(root))
+                        && !self.photos.iter().any(|existing| existing.path == path)
+                    {
                         self.photos.push(photo);
                         scan::sort(&mut self.photos, self.sort_by, self.descending);
                         self.selected = self.photos.iter().position(|photo| photo.path == path);
                         self.reset_images();
-                        self.status = format!("{} photos", self.photos.len());
                     }
-                    Ok((path, None)) => {
-                        self.status = format!(
-                            "Restored {}, but could not read its metadata",
-                            path.display()
-                        );
-                    }
-                    Err(error) => {
-                        self.undo.push(item);
-                        self.status = error;
-                    }
+                } else {
+                    self.status.push_str(", but could not read its metadata");
                 }
+                Task::none()
+            }
+            Message::RestoreFailed(item, error) => {
+                self.trash_busy = false;
+                self.undo.push(item);
+                self.status = error;
                 Task::none()
             }
             Message::TrashOpened(result) => {
@@ -371,17 +345,12 @@ impl App {
             }
         };
 
-        Task::batch([task, self.schedule_scan(), self.schedule_decodes()])
+        Task::batch([task, self.schedule_decodes()])
     }
 
     fn view(&self) -> Element<'_, Message> {
-        if self.scanning {
-            let maximum = self.scan_total.max(1) as f32;
-            let progress = container(progress_bar(
-                0.0..=maximum,
-                self.scan_done.min(self.scan_total) as f32,
-            ))
-            .width(400);
+        if self.scan.is_some() {
+            let progress = container(progress_bar(0.0..=1.0, self.scan_progress)).width(400);
             return container(progress).center_x(Fill).center_y(Fill).into();
         }
         if self.full_view {
@@ -466,10 +435,17 @@ impl App {
                     .height(Fill)
                     .into()
             } else {
-                container(text("Loading..."))
-                    .center_x(Fill)
-                    .center_y(Fill)
-                    .into()
+                let failed = self
+                    .selected
+                    .is_some_and(|index| self.failed.contains(&index));
+                container(text(if failed {
+                    "Could not load photo"
+                } else {
+                    "Loading..."
+                }))
+                .center_x(Fill)
+                .center_y(Fill)
+                .into()
             };
         column![toolbar, content].into()
     }
@@ -512,7 +488,7 @@ impl App {
                 }
             }
             iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, modifiers, .. })
-                if !self.scanning =>
+                if self.scan.is_none() =>
             {
                 if modifiers.command() && key.as_ref() == Key::Character("z") {
                     return self.undo_delete();
@@ -578,44 +554,37 @@ impl App {
         self.photos.clear();
         self.selected = None;
         self.full_view = false;
-        self.scanning = true;
-        self.scan_pending.clear();
-        self.scan_photos.clear();
-        self.scan_total = 0;
-        self.scan_done = 0;
-        self.scan_inflight = 0;
+        self.roots = roots.clone();
+        self.scan_progress = 0.0;
         self.scroll = 0.0;
         self.reset_images();
-        enumerate_task(self.scan_generation, roots)
-    }
 
-    fn schedule_scan(&mut self) -> Task<Message> {
-        if !self.scanning || self.scan_total == 0 {
-            return Task::none();
-        }
-
-        // Small batches keep the progress bar moving without flooding the executor.
-        let mut tasks = Vec::new();
-        while self.scan_inflight < 4 && !self.scan_pending.is_empty() {
-            let count = self.scan_pending.len().min(64);
-            let paths: Vec<_> = self.scan_pending.drain(..count).collect();
-            let generation = self.scan_generation;
-            self.scan_inflight += 1;
-            tasks.push(Task::perform(
-                async move {
-                    let result = tokio::task::spawn_blocking(move || scan::read_photos(paths))
-                        .await
-                        .map_err(|error| error.to_string());
-                    (generation, result, count)
-                },
-                |(generation, result, count)| Message::MetadataBatch(generation, result, count),
-            ));
-        }
-        Task::batch(tasks)
+        let generation = self.scan_generation;
+        let sort_by = self.sort_by;
+        let descending = self.descending;
+        let (task, handle) = Task::stream(iced::stream::channel(1, async move |mut sender| {
+            let mut updates = sender.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                let mut collection = scan::collect(roots, |progress| {
+                    match updates.try_send(Message::ScanProgress(generation, progress)) {
+                        Ok(()) => true,
+                        Err(error) => error.is_full(),
+                    }
+                });
+                scan::sort(&mut collection.photos, sort_by, descending);
+                collection
+            })
+            .await
+            .map_err(|error| error.to_string());
+            let _ = sender.send(Message::Scanned(generation, result)).await;
+        }))
+        .abortable();
+        self.scan = Some(handle.abort_on_drop());
+        task
     }
 
     fn delete_selected(&mut self) -> Task<Message> {
-        if self.deleting {
+        if self.trash_busy {
             return Task::none();
         }
         let Some(path) = self
@@ -626,7 +595,7 @@ impl App {
             return Task::none();
         };
 
-        self.deleting = true;
+        self.trash_busy = true;
         self.status = format!("Moving {} to Trash...", path.display());
         Task::perform(
             async move {
@@ -642,29 +611,29 @@ impl App {
     }
 
     fn undo_delete(&mut self) -> Task<Message> {
-        if self.undoing {
+        if self.trash_busy {
             return Task::none();
         }
         let Some(item) = self.undo.pop() else {
             return Task::none();
         };
 
-        self.undoing = true;
+        self.trash_busy = true;
         let task_item = item.clone();
-        Task::perform(
-            async move {
-                let result = tokio::task::spawn_blocking(move || {
-                    let path = trash_ops::restore(&task_item)?;
-                    let photo = scan::read_photos(vec![path.clone()]).pop();
-                    Ok((path, photo))
-                })
-                .await
-                .map_err(|error| error.to_string())
-                .and_then(|result| result);
-                (item, result)
-            },
-            |(item, result)| Message::Restored(item, result),
-        )
+        Task::future(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                let path = trash_ops::restore(&task_item)?;
+                let photo = scan::read_photo(&path);
+                Ok((path, photo))
+            })
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|result| result);
+            match result {
+                Ok((path, photo)) => Message::Restored(path, photo),
+                Err(error) => Message::RestoreFailed(item, error),
+            }
+        })
     }
 
     fn navigate(&mut self, named: key::Named) {
@@ -734,12 +703,11 @@ impl App {
     fn reset_images(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.loaded.clear();
-        self.loading.clear();
         self.failed.clear();
     }
 
     fn schedule_decodes(&mut self) -> Task<Message> {
-        if self.scanning || self.photos.is_empty() {
+        if self.scan.is_some() || self.photos.is_empty() {
             return Task::none();
         }
 
@@ -777,14 +745,14 @@ impl App {
                 break;
             }
             if self.loaded.contains_key(&index)
-                || self.loading.contains_key(&index)
+                || self.loading.contains(&(index, generation))
                 || self.failed.contains(&index)
             {
                 continue;
             }
 
             let photo = self.photos[index].clone();
-            self.loading.insert(index, generation);
+            self.loading.insert((index, generation));
             tasks.push(Task::perform(
                 async move {
                     tokio::task::spawn_blocking(move || {
@@ -822,19 +790,6 @@ impl App {
             },
         )
     }
-}
-
-fn enumerate_task(generation: u64, roots: Vec<PathBuf>) -> Task<Message> {
-    Task::perform(
-        async move {
-            let result = tokio::task::spawn_blocking(move || scan::enumerate(roots))
-                .await
-                .map_err(|error| error.to_string())
-                .and_then(|result| result);
-            (generation, result)
-        },
-        |(generation, result)| Message::Enumerated(generation, result),
-    )
 }
 
 fn columns(viewport_width: f32, cell_width: f32) -> usize {
@@ -1047,6 +1002,69 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_cache_reset_keeps_old_decodes_in_the_worker_limit() {
+        //
+        // Arrange
+        //
+        let (mut app, _) = App::new(settings::Settings::default(), None);
+        app.scan = None;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        app.photos = vec![scan::read_photo(file.path()).unwrap(); 8];
+        let old = app.generation;
+        let _ = app.update(Message::Scroll(0.0));
+        assert_eq!(app.loading.len(), 4);
+
+        //
+        // Act
+        //
+        let _ = app.update(Message::Open(0));
+        let before_completion = app.loading.clone();
+        let _ = app.update(Message::Decoded(0, old, Err("stale".to_owned())));
+
+        //
+        // Assert
+        //
+        assert!(
+            before_completion
+                .iter()
+                .all(|(_, generation)| *generation == old)
+        );
+        assert_eq!(before_completion.len(), 4);
+        assert_eq!(app.loading.len(), 4);
+        assert!(app.loading.contains(&(0, app.generation)));
+        assert!(!app.failed.contains(&0));
+    }
+
+    #[test]
+    fn undo_updates_only_the_active_collection_and_inserts_a_photo_once() {
+        //
+        // Arrange
+        //
+        let (mut app, _) = App::new(settings::Settings::default(), None);
+        app.scan = None;
+        let album = tempfile::tempdir().unwrap();
+        let file = tempfile::NamedTempFile::new_in(&album).unwrap();
+        let path = file.path().canonicalize().unwrap();
+        let restored = Message::Restored(path.clone(), scan::read_photo(&path));
+        app.roots = vec![album.path().join("other")];
+
+        //
+        // Act
+        //
+        let _ = app.update(restored.clone());
+        assert!(app.photos.is_empty());
+        app.roots = vec![album.path().canonicalize().unwrap()];
+        let _ = app.update(restored.clone());
+        let _ = app.update(restored);
+
+        //
+        // Assert
+        //
+        assert_eq!(app.photos.len(), 1);
+        assert_eq!(app.photos[0].path, path);
+    }
+
+    #[test]
     fn settings_survive_ui_changes_and_restart() {
         //
         // Arrange
@@ -1094,7 +1112,7 @@ mod tests {
         // Arrange
         //
         let (mut app, _) = App::new(settings::Settings::default(), None);
-        app.scanning = false;
+        app.scan = None;
         app.descending = false;
         let photo = scan::Photo {
             path: PathBuf::from("b.jpg"),

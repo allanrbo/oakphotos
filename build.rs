@@ -6,14 +6,18 @@ fn main() {
         destination.display()
     );
     println!("cargo:rustc-link-lib=static=photo_codecs");
-    println!("cargo:rustc-link-lib=static=turbojpeg");
     println!("cargo:rustc-link-lib=static=heif");
-    println!("cargo:rustc-link-lib=static=de265");
-
-    if cfg!(target_os = "linux") {
-        println!("cargo:rustc-link-lib=dylib=stdc++");
-    } else if cfg!(target_os = "macos") {
-        println!("cargo:rustc-link-lib=dylib=c++");
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo:rustc-link-lib=static=turbojpeg-static");
+        println!("cargo:rustc-link-lib=static=libde265");
+    } else {
+        println!("cargo:rustc-link-lib=static=turbojpeg");
+        println!("cargo:rustc-link-lib=static=de265");
+    }
+    match std::env::var("CARGO_CFG_TARGET_OS").unwrap().as_str() {
+        "linux" => println!("cargo:rustc-link-lib=dylib=stdc++"),
+        "macos" => println!("cargo:rustc-link-lib=dylib=c++"),
+        _ => {}
     }
 
     println!("cargo:rerun-if-changed=native/CMakeLists.txt");

@@ -32,32 +32,48 @@ impl std::fmt::Display for SortBy {
     }
 }
 
-pub fn enumerate(roots: Vec<PathBuf>) -> Result<Vec<PathBuf>, String> {
-    let mut paths = Vec::new();
-    let mut seen = HashSet::new();
-
-    // Enumerate first so no pixel data or persistent index is created.
-    for root in roots {
-        if !root.is_dir() {
-            continue;
-        }
-        for entry in walkdir::WalkDir::new(root).follow_links(false) {
-            let entry = entry.map_err(|error| error.to_string())?;
-            if entry.file_type().is_file()
-                && is_supported(entry.path())
-                && seen.insert(entry.path().to_owned())
-            {
-                paths.push(entry.into_path());
-            }
-        }
-    }
-
-    Ok(paths)
+#[derive(Debug, Clone, Default)]
+pub struct Collection {
+    pub roots: Vec<PathBuf>,
+    pub photos: Vec<Photo>,
+    pub skipped: usize,
 }
 
-pub fn read_photos(paths: Vec<PathBuf>) -> Vec<Photo> {
-    // EXIF readers seek directly to metadata; file timestamps are cheap fallbacks.
-    paths.par_iter().filter_map(read_photo).collect()
+pub fn collect(roots: Vec<PathBuf>, mut progress: impl FnMut(f32) -> bool) -> Collection {
+    let mut collection = Collection::default();
+    let mut paths = HashSet::new();
+    for root in roots {
+        let Ok(root) = root.canonicalize() else {
+            collection.skipped += 1;
+            continue;
+        };
+        if !root.is_dir() || collection.roots.contains(&root) {
+            continue;
+        }
+        for entry in walkdir::WalkDir::new(&root) {
+            match entry {
+                Ok(entry) if entry.file_type().is_file() && is_supported(entry.path()) => {
+                    paths.insert(entry.into_path());
+                }
+                Err(_) => collection.skipped += 1,
+                _ => {}
+            }
+        }
+        collection.roots.push(root);
+    }
+
+    // Read metadata in parallel and stop between batches if the view has been replaced.
+    let paths: Vec<_> = paths.into_iter().collect();
+    for (index, batch) in paths.chunks(64).enumerate() {
+        if !progress((index * 64) as f32 / paths.len() as f32) {
+            return Collection::default();
+        }
+        collection
+            .photos
+            .par_extend(batch.par_iter().filter_map(|path| read_photo(path)));
+    }
+    collection.skipped += paths.len() - collection.photos.len();
+    collection
 }
 
 pub fn sort(photos: &mut [Photo], sort_by: SortBy, descending: bool) {
@@ -83,14 +99,19 @@ pub fn is_supported(path: &Path) -> bool {
         || extension.eq_ignore_ascii_case("heif")
 }
 
-fn read_photo(path: &PathBuf) -> Option<Photo> {
-    let metadata = path.metadata().ok()?;
+pub fn read_photo(path: &Path) -> Option<Photo> {
+    let metadata = path.symlink_metadata().ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
     let modified = metadata.modified().unwrap_or(UNIX_EPOCH);
     let created = metadata.created().unwrap_or(modified);
     let mut timestamp = system_timestamp(created);
     let mut orientation = 1;
 
-    if let Ok(exif) = nom_exif::read_exif(path) {
+    if metadata.len() <= crate::decode::MAX_INPUT_BYTES
+        && let Ok(exif) = nom_exif::read_exif(path)
+    {
         if let Some(date) = exif
             .get(ExifTag::DateTimeOriginal)
             .and_then(|value| value.as_datetime())
@@ -106,7 +127,7 @@ fn read_photo(path: &PathBuf) -> Option<Photo> {
     }
 
     Some(Photo {
-        path: path.clone(),
+        path: path.to_owned(),
         timestamp,
         created,
         modified,
@@ -131,6 +152,28 @@ fn system_timestamp(value: SystemTime) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keeps_readable_photos_when_a_root_is_missing() {
+        //
+        // Arrange
+        //
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(root.join("photo.jpg"), []).unwrap();
+
+        //
+        // Act
+        //
+        let result = collect(vec![root.join("missing"), root.clone()], |_| true);
+
+        //
+        // Assert
+        //
+        assert_eq!(result.skipped, 1);
+        assert_eq!(result.photos.len(), 1);
+        assert_eq!(result.photos[0].path, root.join("photo.jpg"));
+    }
 
     #[test]
     fn sorts_each_field_in_both_directions() {

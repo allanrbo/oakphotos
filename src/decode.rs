@@ -1,7 +1,11 @@
 use fast_image_resize::images::Image;
 use fast_image_resize::{PixelType, ResizeAlg, ResizeOptions, Resizer};
 use std::ffi::c_int;
+use std::io::Read;
 use std::path::Path;
+use std::sync::LazyLock;
+
+pub const MAX_INPUT_BYTES: u64 = 128 * 1024 * 1024;
 
 #[repr(C)]
 struct PhotoPixels {
@@ -42,7 +46,20 @@ pub fn decode(
     target_width: u32,
     target_height: u32,
 ) -> Result<DecodedPhoto, String> {
-    let input = std::fs::read(path).map_err(|error| error.to_string())?;
+    // Bound the read even if the file grows after the metadata check.
+    let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+    let size = file.metadata().map_err(|error| error.to_string())?.len();
+    let oversized = || format!("{} exceeds the 128 MiB input limit", path.display());
+    if size > MAX_INPUT_BYTES {
+        return Err(oversized());
+    }
+    let mut input = Vec::with_capacity(size as usize);
+    file.take(MAX_INPUT_BYTES + 1)
+        .read_to_end(&mut input)
+        .map_err(|error| error.to_string())?;
+    if input.len() as u64 > MAX_INPUT_BYTES {
+        return Err(oversized());
+    }
     let mut output = PhotoPixels {
         data: std::ptr::null_mut(),
         width: 0,
@@ -75,6 +92,7 @@ pub fn decode(
             )
         }
     };
+    drop(input);
     if success == 0 || output.data.is_null() || output.width <= 0 || output.height <= 0 {
         return Err(format!("could not decode {}", path.display()));
     }
@@ -114,11 +132,13 @@ fn resize(
         PixelType::U8x4,
     )
     .map_err(|error| error.to_string())?;
-    let mapper = fast_image_resize::create_srgb_mapper();
+    static MAPPER: LazyLock<fast_image_resize::PixelComponentMapper> =
+        LazyLock::new(fast_image_resize::create_srgb_mapper);
     let mut linear_source = Image::new(decoded.width, decoded.height, PixelType::U16x4);
-    mapper
+    MAPPER
         .forward_map(&source, &mut linear_source)
         .map_err(|error| error.to_string())?;
+    drop(source);
 
     let mut linear_destination = Image::new(width, height, PixelType::U16x4);
     let options = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(
@@ -127,8 +147,9 @@ fn resize(
     Resizer::new()
         .resize(&linear_source, &mut linear_destination, &options)
         .map_err(|error| error.to_string())?;
+    drop(linear_source);
     let mut destination = Image::new(width, height, PixelType::U8x4);
-    mapper
+    MAPPER
         .backward_map(&linear_destination, &mut destination)
         .map_err(|error| error.to_string())?;
 
@@ -196,6 +217,25 @@ fn orient(decoded: DecodedPhoto, orientation: u8) -> DecodedPhoto {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_oversized_files_before_decoding() {
+        //
+        // Arrange
+        //
+        let file = tempfile::NamedTempFile::new().unwrap();
+        file.as_file().set_len(128 * 1024 * 1024 + 1).unwrap();
+
+        //
+        // Act
+        //
+        let error = decode(file.path(), 1, 100, 100).unwrap_err();
+
+        //
+        // Assert
+        //
+        assert!(error.contains("exceeds the 128 MiB input limit"));
+    }
 
     #[test]
     fn fits_without_upscaling() {

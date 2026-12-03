@@ -24,7 +24,7 @@ ExternalProject_Add(libjpeg_turbo_external
 
 ExternalProject_Add(libde265_external
     GIT_REPOSITORY https://github.com/strukturag/libde265.git
-    GIT_TAG v1.0.16
+    GIT_TAG v1.1.3
     GIT_SHALLOW TRUE
     CMAKE_ARGS
         ${COMMON_ARGS}
@@ -34,17 +34,20 @@ ExternalProject_Add(libde265_external
 ExternalProject_Add(libheif_external
     DEPENDS libde265_external
     GIT_REPOSITORY https://github.com/strukturag/libheif.git
-    GIT_TAG v1.23.0
+    GIT_TAG v1.23.7
     GIT_SHALLOW TRUE
     CMAKE_ARGS
         ${COMMON_ARGS}
         -DCMAKE_PREFIX_PATH=${CODEC_PREFIX}
+        "-DCMAKE_CXX_FLAGS=${CMAKE_CXX_FLAGS} -DLIBDE265_STATIC_BUILD"
         -DBUILD_TESTING=OFF
         -DENABLE_PLUGIN_LOADING=OFF
         -DWITH_EXAMPLES=OFF
         -DWITH_LIBDE265=ON
         -DWITH_LIBDE265_PLUGIN=OFF
         -DWITH_X265=OFF
+        -DWITH_X264=OFF
+        -DWITH_OpenH264_DECODER=OFF
         -DWITH_AOM_DECODER=OFF
         -DWITH_AOM_ENCODER=OFF
         -DWITH_DAV1D=OFF
@@ -57,6 +60,7 @@ add_dependencies(photo_codecs
     libde265_external
     libheif_external)
 target_compile_features(photo_codecs PRIVATE cxx_std_17)
+target_compile_definitions(photo_codecs PRIVATE LIBHEIF_STATIC_BUILD)
 target_include_directories(photo_codecs PRIVATE "${CODEC_PREFIX}/include")
 
 install(TARGETS photo_codecs ARCHIVE DESTINATION lib)

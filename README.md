@@ -7,6 +7,8 @@ a catalog or persistent thumbnail cache.
 libjpeg-turbo, libheif, and libde265 are built from source by Cargo and linked
 statically into the executable. Images are loaded only around the visible
 viewport and resized with linear-light Lanczos3 filtering.
+To bound memory use, the viewer accepts images up to 128 MiB and 64 megapixels.
+Unreadable directory entries are skipped and counted in the scan status.
 
 ## Run
 

@@ -3,7 +3,10 @@
 #include <cstring>
 
 #include <libheif/heif.h>
+#include <libheif/heif_security.h>
 #include <turbojpeg.h>
+
+static constexpr int max_pixels = 64'000'000;
 
 extern "C" {
 
@@ -15,12 +18,13 @@ struct PhotoPixels {
 };
 
 static int copy_heif_pixels(const heif_image* image, PhotoPixels* output) {
-    int stride = 0;
-    const unsigned char* source = heif_image_get_plane_readonly(
+    size_t stride = 0;
+    const unsigned char* source = heif_image_get_plane_readonly2(
         image, heif_channel_interleaved, &stride);
     int width = heif_image_get_width(image, heif_channel_interleaved);
     int height = heif_image_get_height(image, heif_channel_interleaved);
-    if (source == nullptr || width <= 0 || height <= 0) {
+    if (source == nullptr || width <= 0 || height <= 0 ||
+        width > max_pixels / height || stride < static_cast<size_t>(width) * 4) {
         return 0;
     }
     size_t output_size = static_cast<size_t>(width) * height * 4;
@@ -52,8 +56,10 @@ int photo_decode_jpeg(const unsigned char* input, size_t input_size,
     int height = 0;
     int subsampling = 0;
     int colorspace = 0;
-    if (tjDecompressHeader3(decoder, input, input_size, &width, &height,
-                            &subsampling, &colorspace) != 0) {
+    if (tj3Set(decoder, TJPARAM_MAXMEMORY, 256) != 0 ||
+        tjDecompressHeader3(decoder, input, input_size, &width, &height,
+                            &subsampling, &colorspace) != 0 ||
+        width <= 0 || height <= 0 || width > max_pixels / height) {
         tjDestroy(decoder);
         return 0;
     }
@@ -108,6 +114,9 @@ int photo_decode_heif(const unsigned char* input, size_t input_size,
         return 0;
     }
 
+    auto* limits = heif_context_get_security_limits(context);
+    limits->max_image_size_pixels = max_pixels;
+    limits->max_total_memory = 512ULL * 1024 * 1024;
     heif_error error = heif_context_read_from_memory_without_copy(
         context, input, input_size, nullptr);
     if (error.code != heif_error_Ok) {
@@ -125,6 +134,11 @@ int photo_decode_heif(const unsigned char* input, size_t input_size,
     heif_image_handle* decode_handle = handle;
     int primary_width = heif_image_handle_get_width(handle);
     int primary_height = heif_image_handle_get_height(handle);
+    if (primary_width <= 0 || primary_height <= 0 || primary_width > max_pixels / primary_height) {
+        heif_image_handle_release(handle);
+        heif_context_free(context);
+        return 0;
+    }
     double scale = std::min(1.0, std::min(
         static_cast<double>(target_width) / primary_width,
         static_cast<double>(target_height) / primary_height));
@@ -133,7 +147,7 @@ int photo_decode_heif(const unsigned char* input, size_t input_size,
     heif_item_id thumbnail_ids[16];
     int thumbnail_count = heif_image_handle_get_list_of_thumbnail_IDs(
         handle, thumbnail_ids, 16);
-    int best_area = primary_width * primary_height;
+    int64_t best_area = static_cast<int64_t>(primary_width) * primary_height;
     for (int index = 0; index < thumbnail_count; ++index) {
         heif_image_handle* thumbnail = nullptr;
         error = heif_image_handle_get_thumbnail(handle, thumbnail_ids[index], &thumbnail);
@@ -143,7 +157,7 @@ int photo_decode_heif(const unsigned char* input, size_t input_size,
 
         int width = heif_image_handle_get_width(thumbnail);
         int height = heif_image_handle_get_height(thumbnail);
-        int area = width * height;
+        int64_t area = static_cast<int64_t>(width) * height;
         if (width >= needed_width && height >= needed_height && area < best_area) {
             if (decode_handle != handle) {
                 heif_image_handle_release(decode_handle);
