@@ -22,12 +22,15 @@ for prerequisites and packaging.
 Use the slider to resize thumbnails. The grid opens newest first by EXIF capture
 time, falling back to file creation time and then modification time. The toolbar
 also lets you sort by filename or either file timestamp and reverse the order.
+Click **Full screen** to hide the toolbar and fill the screen in either view.
 
 | Action | Shortcut |
 | --- | --- |
 | Navigate | Arrow keys, Page Up/Down, Home, End |
 | Open the selected photo | Enter or double-click |
+| Toggle fullscreen | F |
 | Return to the grid | Esc |
+| Leave fullscreen from the grid | Esc |
 | Move the selected photo to Trash | Delete (Cmd+Backspace on macOS) |
 | Undo the last deletion this session | Ctrl+Z (Cmd+Z on macOS) |
 | Open the system Trash | Ctrl+Shift+T (Cmd+Shift+T on macOS) |

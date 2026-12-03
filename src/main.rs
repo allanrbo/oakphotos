@@ -10,7 +10,7 @@ use iced::widget::{
     button, canvas, column, container, image, pick_list, progress_bar, row, scrollable, slider,
     space, text,
 };
-use iced::{Color, ContentFit, Element, Fill, Point, Rectangle, Size, Task, Theme};
+use iced::{Color, ContentFit, Element, Fill, Point, Rectangle, Size, Task, Theme, window};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -66,6 +66,8 @@ struct App {
     failed: HashSet<usize>,
     selected: Option<usize>,
     full_view: bool,
+    fullscreen: bool,
+    displayed_photo: Option<DisplayedPhoto>,
     roots: Vec<PathBuf>,
     scan: Option<iced::task::Handle>,
     scan_progress: f32,
@@ -77,6 +79,7 @@ struct App {
     scroll: f32,
     cell_width: f32,
     viewport: Size,
+    windowed_size: Size,
     generation: u64,
 }
 
@@ -85,6 +88,13 @@ struct LoadedPhoto {
     handle: iced::widget::image::Handle,
     width: u32,
     height: u32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct DisplayedPhoto {
+    generation: u64,
+    path: PathBuf,
+    allocation: image::Allocation,
 }
 
 #[derive(Debug, Default)]
@@ -127,6 +137,7 @@ enum Message {
     ScanProgress(u64, f32),
     Scanned(u64, Result<scan::Collection, String>),
     Decoded(usize, u64, Result<decode::DecodedPhoto, String>),
+    PhotoReady(usize, u64, image::Allocation),
     Deleted(PathBuf, Result<trash_ops::DeleteOutcome, String>),
     Restored(PathBuf, Option<scan::Photo>),
     RestoreFailed(trash_ops::UndoItem, String),
@@ -137,6 +148,8 @@ enum Message {
     Select(usize),
     Open(usize),
     BackToGrid,
+    ToggleFullscreen,
+    WindowMode(Size, window::Mode),
     CellWidthChanged(f32),
     CellWidthCommitted,
     SortByChanged(scan::SortBy),
@@ -156,6 +169,8 @@ impl App {
             failed: HashSet::new(),
             selected: None,
             full_view: false,
+            fullscreen: false,
+            displayed_photo: None,
             roots: Vec::new(),
             scan: None,
             scan_progress: 0.0,
@@ -167,6 +182,7 @@ impl App {
             scroll: 0.0,
             cell_width: settings.cell_width,
             viewport: settings.window_size,
+            windowed_size: settings.window_size,
             generation: 0,
         };
         let task = if roots.is_empty() {
@@ -205,29 +221,52 @@ impl App {
                 Task::none()
             }
             Message::Decoded(index, generation, result) => {
-                self.loading.remove(&(index, generation));
                 if generation == self.generation {
                     match result {
                         Ok(photo) => {
+                            let handle =
+                                image::Handle::from_rgba(photo.width, photo.height, photo.pixels);
+                            if self.full_view {
+                                // Keep the old allocation visible and the worker slot occupied until upload finishes.
+                                return image::allocate(handle).map(move |result| match result {
+                                    Ok(allocation) => {
+                                        Message::PhotoReady(index, generation, allocation)
+                                    }
+                                    Err(error) => {
+                                        Message::Decoded(index, generation, Err(error.to_string()))
+                                    }
+                                });
+                            }
                             self.failed.remove(&index);
                             self.loaded.insert(
                                 index,
                                 LoadedPhoto {
-                                    handle: iced::widget::image::Handle::from_rgba(
-                                        photo.width,
-                                        photo.height,
-                                        photo.pixels,
-                                    ),
+                                    handle,
                                     width: photo.width,
                                     height: photo.height,
                                 },
                             );
                         }
                         Err(error) => {
+                            if self.full_view {
+                                self.displayed_photo = None;
+                            }
                             self.failed.insert(index);
                             self.status = error;
                         }
                     }
+                }
+                self.loading.remove(&(index, generation));
+                Task::none()
+            }
+            Message::PhotoReady(index, generation, allocation) => {
+                self.loading.remove(&(index, generation));
+                if generation == self.generation {
+                    self.displayed_photo = Some(DisplayedPhoto {
+                        generation,
+                        path: self.photos[index].path.clone(),
+                        allocation,
+                    });
                 }
                 Task::none()
             }
@@ -318,10 +357,18 @@ impl App {
                 self.reset_images();
                 Task::none()
             }
-            Message::BackToGrid => {
-                self.full_view = false;
-                self.reset_images();
-                self.sync_scrollbar()
+            Message::BackToGrid => self.back_to_grid(),
+            Message::ToggleFullscreen => self.toggle_fullscreen(),
+            Message::WindowMode(size, mode) => {
+                if size == self.viewport {
+                    if mode == window::Mode::Windowed && size != self.windowed_size {
+                        self.windowed_size = size;
+                        self.save_settings();
+                    }
+                    self.update_fullscreen(mode == window::Mode::Fullscreen)
+                } else {
+                    Task::none()
+                }
             }
             Message::CellWidthChanged(width) => {
                 self.cell_width = width;
@@ -353,36 +400,57 @@ impl App {
             let progress = container(progress_bar(0.0..=1.0, self.scan_progress)).width(400);
             return container(progress).center_x(Fill).center_y(Fill).into();
         }
-        if self.full_view {
-            return self.full_view();
+        let content = if self.full_view {
+            self.full_view()
+        } else {
+            self.grid_view()
+        };
+        if self.fullscreen {
+            return content;
         }
 
-        let toolbar = row![
-            text(&self.status),
-            slider(120.0..=1200.0, self.cell_width, Message::CellWidthChanged)
-                .step(10.0)
-                .on_release(Message::CellWidthCommitted)
-                .width(240),
-            text("Sort by"),
-            pick_list(
-                [
-                    scan::SortBy::Filename,
-                    scan::SortBy::ExifTime,
-                    scan::SortBy::Created,
-                    scan::SortBy::Modified,
-                ],
-                Some(self.sort_by),
-                Message::SortByChanged,
-            )
-            .padding([2, 8]),
-            button(if self.descending {
-                "Descending"
-            } else {
-                "Ascending"
-            })
-            .on_press(Message::SortDirectionToggled)
-            .padding([2, 8]),
-        ]
+        let toolbar = if self.full_view
+            && let Some(index) = self.viewed_photo_index()
+        {
+            row![
+                text(format!("Photo {} of {}", index + 1, self.photos.len())),
+                button("Back to grid")
+                    .on_press(Message::BackToGrid)
+                    .padding([2, 8]),
+            ]
+        } else {
+            row![
+                text(&self.status),
+                slider(120.0..=1200.0, self.cell_width, Message::CellWidthChanged)
+                    .step(10.0)
+                    .on_release(Message::CellWidthCommitted)
+                    .width(240),
+                text("Sort by"),
+                pick_list(
+                    [
+                        scan::SortBy::Filename,
+                        scan::SortBy::ExifTime,
+                        scan::SortBy::Created,
+                        scan::SortBy::Modified,
+                    ],
+                    Some(self.sort_by),
+                    Message::SortByChanged,
+                )
+                .padding([2, 8]),
+                button(if self.descending {
+                    "Descending"
+                } else {
+                    "Ascending"
+                })
+                .on_press(Message::SortDirectionToggled)
+                .padding([2, 8]),
+            ]
+        }
+        .push(
+            button("Full screen")
+                .on_press(Message::ToggleFullscreen)
+                .padding([2, 8]),
+        )
         .spacing(12)
         .padding(8)
         .height(42)
@@ -392,6 +460,10 @@ impl App {
             ..container::Style::default()
         });
 
+        column![toolbar, content].into()
+    }
+
+    fn grid_view(&self) -> Element<'_, Message> {
         let grid = canvas(GridCanvas {
             photos: &self.photos,
             loaded: &self.loaded,
@@ -410,44 +482,29 @@ impl App {
         .width(10)
         .height(Fill)
         .on_scroll(|viewport| Message::ScrollbarScrolled(viewport.absolute_offset().y));
-        column![toolbar, row![grid, scrollbar]].into()
+        row![grid, scrollbar].into()
     }
 
     fn full_view(&self) -> Element<'_, Message> {
-        let toolbar = row![
-            button("Grid").on_press(Message::BackToGrid),
-            text(&self.status),
-        ]
-        .spacing(12)
-        .padding(8)
-        .height(42)
-        .align_y(iced::Alignment::Center);
-        let toolbar = container(toolbar).width(Fill).style(|_| container::Style {
-            background: Some(Color::from_rgb8(64, 64, 64).into()),
-            ..container::Style::default()
-        });
-
-        let content: Element<'_, Message> =
-            if let Some(photo) = self.selected.and_then(|index| self.loaded.get(&index)) {
-                image(photo.handle.clone())
-                    .content_fit(ContentFit::Contain)
-                    .width(Fill)
-                    .height(Fill)
-                    .into()
-            } else {
-                let failed = self
-                    .selected
-                    .is_some_and(|index| self.failed.contains(&index));
-                container(text(if failed {
-                    "Could not load photo"
-                } else {
-                    "Loading..."
-                }))
-                .center_x(Fill)
-                .center_y(Fill)
+        if let Some(photo) = &self.displayed_photo {
+            image(photo.allocation.handle().clone())
+                .content_fit(ContentFit::Contain)
+                .width(Fill)
+                .height(Fill)
                 .into()
-            };
-        column![toolbar, content].into()
+        } else {
+            let failed = self
+                .selected
+                .is_some_and(|index| self.failed.contains(&index));
+            container(text(if failed {
+                "Could not load photo"
+            } else {
+                "Loading..."
+            }))
+            .center_x(Fill)
+            .center_y(Fill)
+            .into()
+        }
     }
 
     fn subscription(&self) -> iced::Subscription<Message> {
@@ -477,19 +534,34 @@ impl App {
                 if size.width <= 0.0 || size.height <= 0.0 {
                     return Task::none();
                 }
+                // Keep the first visible photo in view when the column count changes.
+                let old_columns = columns(self.grid_width(), self.cell_width);
                 self.viewport = size;
-                self.save_settings();
+                let new_columns = columns(self.grid_width(), self.cell_width);
+                if old_columns != new_columns {
+                    let row_height = self.cell_width + 12.0;
+                    let row = (self.scroll / row_height).floor() as usize;
+                    self.scroll = (row * old_columns / new_columns) as f32 * row_height
+                        + self.scroll % row_height;
+                }
                 self.scroll = self.scroll.clamp(0.0, self.max_scroll());
-                if self.full_view {
+                let scroll = if self.full_view {
                     self.reset_images();
                     Task::none()
                 } else {
                     self.sync_scrollbar()
-                }
+                };
+                let mode = window::oldest()
+                    .and_then(window::mode)
+                    .map(move |mode| Message::WindowMode(size, mode));
+                Task::batch([scroll, mode])
             }
-            iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, modifiers, .. })
-                if self.scan.is_none() =>
-            {
+            iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                key,
+                modifiers,
+                repeat,
+                ..
+            }) if self.scan.is_none() => {
                 if modifiers.command() && key.as_ref() == Key::Character("z") {
                     return self.undo_delete();
                 }
@@ -515,9 +587,14 @@ impl App {
                 }
 
                 match key.as_ref() {
-                    Key::Named(key::Named::Escape) if self.full_view => {
-                        self.full_view = false;
-                        self.reset_images();
+                    Key::Character("f") if !repeat && modifiers.is_empty() => {
+                        return self.toggle_fullscreen();
+                    }
+                    Key::Named(key::Named::Escape) if !repeat && self.full_view => {
+                        return self.back_to_grid();
+                    }
+                    Key::Named(key::Named::Escape) if !repeat && self.fullscreen => {
+                        return self.toggle_fullscreen();
                     }
                     Key::Named(key::Named::Enter) if !self.full_view => {
                         if self.selected.is_some() {
@@ -587,6 +664,14 @@ impl App {
         if self.trash_busy {
             return Task::none();
         }
+        // During navigation the visible photo may still be the previous selection.
+        if self
+            .displayed_photo
+            .as_ref()
+            .is_some_and(|photo| photo.generation != self.generation)
+        {
+            return Task::none();
+        }
         let Some(path) = self
             .selected
             .and_then(|index| self.photos.get(index))
@@ -636,12 +721,70 @@ impl App {
         })
     }
 
+    fn update_fullscreen(&mut self, fullscreen: bool) -> Task<Message> {
+        if self.fullscreen == fullscreen {
+            return Task::none();
+        }
+        self.fullscreen = fullscreen;
+        if self.full_view {
+            self.reset_images();
+            Task::none()
+        } else {
+            self.scroll = self.scroll.min(self.max_scroll());
+            self.sync_scrollbar()
+        }
+    }
+
+    fn toggle_fullscreen(&mut self) -> Task<Message> {
+        let layout = self.update_fullscreen(!self.fullscreen);
+        let mode = if self.fullscreen {
+            window::Mode::Fullscreen
+        } else {
+            window::Mode::Windowed
+        };
+        Task::batch([
+            layout,
+            window::oldest().and_then(move |id| window::set_mode(id, mode)),
+        ])
+    }
+
+    fn viewed_photo_index(&self) -> Option<usize> {
+        // During navigation the previous photo stays visible until its replacement is ready.
+        if let Some(displayed) = &self.displayed_photo
+            && displayed.generation != self.generation
+        {
+            return self
+                .photos
+                .iter()
+                .position(|photo| photo.path == displayed.path);
+        }
+        self.selected
+    }
+
+    fn back_to_grid(&mut self) -> Task<Message> {
+        self.selected = self.viewed_photo_index();
+        self.full_view = false;
+        self.reset_images();
+
+        // Preserve the offset if the selected card is visible. Otherwise center its row.
+        if let Some(index) = self.selected {
+            let row = index / columns(self.grid_width(), self.cell_width);
+            let top = row as f32 * (self.cell_width + 12.0) + 6.0;
+            let height = self.content_height();
+            if top >= self.scroll + height || top + self.cell_width <= self.scroll {
+                self.scroll =
+                    (top + (self.cell_width - height) / 2.0).clamp(0.0, self.max_scroll());
+            }
+        }
+        self.sync_scrollbar()
+    }
+
     fn navigate(&mut self, named: key::Named) {
         if self.photos.is_empty() {
             return;
         }
         let columns = columns(self.grid_width(), self.cell_width);
-        let visible_rows = (self.grid_height() / (self.cell_width + 12.0))
+        let visible_rows = (self.content_height() / (self.cell_width + 12.0))
             .floor()
             .max(1.0) as usize;
         let first_visible = (self.scroll / (self.cell_width + 12.0)).floor() as usize * columns;
@@ -657,7 +800,9 @@ impl App {
         ));
 
         if self.full_view {
-            self.reset_images();
+            if self.selected != Some(current) {
+                self.reset_images();
+            }
             return;
         }
 
@@ -667,8 +812,8 @@ impl App {
         let bottom = top + self.cell_width + 12.0;
         if top < self.scroll {
             self.scroll = top;
-        } else if bottom > self.scroll + self.grid_height() {
-            self.scroll = bottom - self.grid_height();
+        } else if bottom > self.scroll + self.content_height() {
+            self.scroll = bottom - self.content_height();
         }
         self.scroll = self.scroll.clamp(0.0, self.max_scroll());
     }
@@ -681,7 +826,7 @@ impl App {
             cell_width: self.cell_width,
             sort_by: self.sort_by,
             descending: self.descending,
-            window_size: self.viewport,
+            window_size: self.windowed_size,
         };
         if let Err(error) = settings.save(path) {
             self.status = format!("Could not save settings: {error}");
@@ -704,6 +849,9 @@ impl App {
         self.generation = self.generation.wrapping_add(1);
         self.loaded.clear();
         self.failed.clear();
+        if !self.full_view {
+            self.displayed_photo = None;
+        }
     }
 
     fn schedule_decodes(&mut self) -> Task<Message> {
@@ -712,20 +860,27 @@ impl App {
         }
 
         let (range, target_width, target_height) = if self.full_view {
+            if self
+                .displayed_photo
+                .as_ref()
+                .is_some_and(|photo| photo.generation == self.generation)
+            {
+                return Task::none();
+            }
             let Some(index) = self.selected else {
                 return Task::none();
             };
             (
                 index..index + 1,
                 self.viewport.width.max(1.0) as u32,
-                self.grid_height().max(1.0) as u32,
+                self.content_height() as u32,
             )
         } else {
             (
                 resident_range(
                     self.photos.len(),
                     self.grid_width(),
-                    self.grid_height(),
+                    self.content_height(),
                     self.scroll,
                     self.cell_width,
                 ),
@@ -772,12 +927,16 @@ impl App {
         (self.viewport.width - 10.0).max(1.0)
     }
 
-    fn grid_height(&self) -> f32 {
-        (self.viewport.height - 42.0).max(1.0)
+    fn content_height(&self) -> f32 {
+        if self.fullscreen {
+            self.viewport.height
+        } else {
+            (self.viewport.height - 42.0).max(1.0)
+        }
     }
 
     fn max_scroll(&self) -> f32 {
-        (grid_height(self.photos.len(), self.grid_width(), self.cell_width) - self.grid_height())
+        (grid_height(self.photos.len(), self.grid_width(), self.cell_width) - self.content_height())
             .max(0.0)
     }
 
@@ -1002,6 +1161,93 @@ mod tests {
     use super::*;
 
     #[test]
+    fn returning_to_grid_preserves_the_offset_or_reveals_the_viewed_photo() {
+        //
+        // Arrange
+        //
+        let (mut app, _) = App::new(settings::Settings::default(), None);
+        app.scan = None;
+        app.viewport = Size::new(800.0, 600.0);
+        app.cell_width = 200.0;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        app.photos = vec![scan::read_photo(file.path()).unwrap(); 90];
+        let _ = app.update(Message::ScrollbarScrolled(280.0));
+
+        //
+        // Act
+        //
+        let _ = app.update(Message::Open(5));
+        let _ = app.update(Message::BackToGrid);
+        assert_eq!(app.selected, Some(5));
+        assert_eq!(app.scroll, 280.0);
+        let _ = app.update(Message::Open(5));
+        app.navigate(key::Named::PageDown);
+        app.navigate(key::Named::PageDown);
+        let _ = app.update(Message::BackToGrid);
+
+        //
+        // Assert
+        //
+        assert_eq!(app.selected, Some(17));
+        assert_eq!(app.scroll, 887.0);
+    }
+
+    #[test]
+    fn full_view_keeps_the_visible_photo_until_the_latest_selection_loads() {
+        use iced_tiny_skia::core::image::Renderer as _;
+
+        //
+        // Arrange
+        //
+        let (mut app, _) = App::new(settings::Settings::default(), None);
+        app.scan = None;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        app.photos = vec![scan::read_photo(file.path()).unwrap(); 3];
+        app.photos[2].path = PathBuf::from("third.jpg");
+        let pixels = decode::DecodedPhoto {
+            pixels: vec![0, 0, 0, 255],
+            width: 1,
+            height: 1,
+        };
+        let renderer = iced_tiny_skia::Renderer::new(iced::Font::default(), iced::Pixels(16.0));
+        let allocate = || {
+            renderer
+                .load_image(&image::Handle::from_rgba(1, 1, pixels.pixels.clone()))
+                .unwrap()
+        };
+        let _ = app.update(Message::Open(0));
+        let _ = app.update(Message::Decoded(0, app.generation, Ok(pixels.clone())));
+        let _ = app.update(Message::PhotoReady(0, app.generation, allocate()));
+        let first = app.displayed_photo.clone();
+
+        //
+        // Act
+        //
+        app.navigate(key::Named::ArrowRight);
+        let skipped = app.generation;
+        let _ = app.update(Message::Decoded(1, skipped, Ok(pixels.clone())));
+        app.navigate(key::Named::ArrowRight);
+        let _ = app.update(Message::PhotoReady(1, skipped, allocate()));
+        let _ = app.update(Message::Decoded(2, app.generation, Ok(pixels.clone())));
+        assert_eq!(app.displayed_photo, first);
+        assert_eq!(app.viewed_photo_index(), Some(0));
+        let _ = app.delete_selected();
+        assert!(!app.trash_busy);
+        let latest = allocate();
+        let _ = app.update(Message::PhotoReady(2, app.generation, latest.clone()));
+
+        //
+        // Assert
+        //
+        assert_eq!(app.displayed_photo.as_ref().unwrap().allocation, latest);
+        assert_eq!(app.viewed_photo_index(), Some(2));
+        app.navigate(key::Named::ArrowLeft);
+        let _ = app.update(Message::BackToGrid);
+        assert_eq!(app.selected, Some(2));
+        assert!(app.displayed_photo.is_none());
+    }
+
+    #[test]
     fn a_cache_reset_keeps_old_decodes_in_the_worker_limit() {
         //
         // Arrange
@@ -1087,6 +1333,19 @@ mod tests {
         let _ = app.update(Message::Event(iced::Event::Window(
             iced::window::Event::Resized(Size::new(1280.0, 720.0)),
         )));
+        let _ = app.update(Message::WindowMode(
+            Size::new(1280.0, 720.0),
+            window::Mode::Windowed,
+        ));
+        let fullscreen_size = Size::new(1920.0, 1080.0);
+        let _ = app.update(Message::Event(iced::Event::Window(window::Event::Resized(
+            fullscreen_size,
+        ))));
+        let _ = app.update(Message::WindowMode(
+            fullscreen_size,
+            window::Mode::Fullscreen,
+        ));
+        let _ = app.update(Message::CellWidthCommitted);
         let _ = app.update(Message::Event(iced::Event::Window(
             iced::window::Event::Resized(Size::ZERO),
         )));

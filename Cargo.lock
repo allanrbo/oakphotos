@@ -2348,6 +2348,7 @@ dependencies = [
  "cmake",
  "fast_image_resize",
  "iced",
+ "iced_tiny_skia",
  "nom-exif",
  "objc2-foundation 0.3.2",
  "rayon",
